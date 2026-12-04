@@ -18,7 +18,7 @@ import { readProjectionSnapshot, installPageProjection } from './page-state/proj
  * stale for the next embed pass. Shared by CLI embed + embed-stale.
  */
 
-import { chunkText } from './chunkers/recursive.ts';
+import { chunkText, exactLocalTokenCount } from './chunkers/recursive.ts';
 import { fenceTrustMarker, markFenceChunk, unmarkFenceChunk } from './eligibility/fence-overlay.ts';
 import { estimateEmbedTokens } from './chunkers/token-estimate.ts';
 import { resolveMaxChunkTokens } from './embedding-input-limit.ts';
@@ -83,7 +83,7 @@ export function healOversizedChunks(
   let splitCount = 0;
 
   for (const c of chunks) {
-    const tokens = estimateEmbedTokens(c.chunk_text);
+    const tokens = exactLocalTokenCount(c.chunk_text) ?? estimateEmbedTokens(c.chunk_text);
     if (tokens <= maxTokens) {
       // Metadata fields are optional: upsertChunks COALESCEs them when
       // chunk_text at this index is unchanged, so omitting them is safe.
@@ -91,7 +91,7 @@ export function healOversizedChunks(
         chunk_index: out.length,
         chunk_text: c.chunk_text,
         chunk_source: c.chunk_source,
-        token_count: c.token_count || Math.ceil(c.chunk_text.length / 4),
+        token_count: process.env.GBRAIN_EXACT_CHUNK_URL ? tokens : c.token_count || Math.ceil(c.chunk_text.length / 4),
       }));
       continue;
     }
@@ -99,12 +99,12 @@ export function healOversizedChunks(
     splitCount++;
     // #5575 ENG-1: a low-tier facts-fence chunk keeps its trust marker on every piece.
     const { tier, unconfirmed, body } = unmarkFenceChunk(c.chunk_text);
-    const room = tier ? Math.max(1, maxTokens - estimateEmbedTokens(fenceTrustMarker(tier, unconfirmed)) - 1) : maxTokens;
+    const room = tier ? Math.max(1, maxTokens - (exactLocalTokenCount(fenceTrustMarker(tier, unconfirmed)) ?? estimateEmbedTokens(fenceTrustMarker(tier, unconfirmed))) - 1) : maxTokens;
     const parts = chunkText(body, { maxTokens: room });
     // Pathological: estimator / splitter disagreement — hard-split by chars
     // so we never re-emit the original oversized row unchanged.
     const pieces =
-      parts.length > 1 || (parts[0] && estimateEmbedTokens(parts[0].text) <= room)
+      parts.length > 1 || (parts[0] && (exactLocalTokenCount(parts[0].text) ?? estimateEmbedTokens(parts[0].text)) <= room)
         ? parts.map((p) => p.text)
         : hardSplitByChars(body, room);
 
@@ -115,7 +115,7 @@ export function healOversizedChunks(
         chunk_index: out.length,
         chunk_text: text,
         chunk_source: c.chunk_source,
-        token_count: Math.ceil(text.length / 4),
+        token_count: exactLocalTokenCount(text) ?? Math.ceil(text.length / 4),
       }));
     }
   }

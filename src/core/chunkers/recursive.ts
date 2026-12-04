@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 /**
  * Recursive Delimiter-Aware Text Chunker
  * Ported from production Ruby implementation (text_chunker.rb, 205 LOC)
@@ -131,7 +132,34 @@ export function chunkText(text: string, opts?: ChunkOptions): TextChunk[] {
  * credential-safe): segmented pages build it per segment from stored regions
  * (page-body/segment-chunks.ts). Spans index `stripped`.
  */
+/** Local EmbeddingGemma deployment: exact tokenizer spans, preserving native sanitization. */
+export function exactLocalChunks(text: string, maxTokens = 512, spans = false): TextChunk[] | undefined {
+  const url = process.env.GBRAIN_EXACT_CHUNK_URL;
+  if (!url) return undefined;
+  const r = spawnSync('curl', ['--noproxy', '*', '-fsS', '--max-time', '30', '-H', 'Content-Type: application/json', '--data-binary', '@-', url], {
+    input: JSON.stringify({text, max_tokens: Math.min(512,maxTokens), overlap: 50}),
+    encoding: 'utf8', maxBuffer: 128 * 1024 * 1024,
+  });
+  if (r.status !== 0) throw new Error('Local exact tokenizer chunking failed: ' + r.stderr);
+  const result = JSON.parse(r.stdout) as {chunks: Array<{text:string, byte_start:number, byte_end:number, tokens:number}>};
+  return result.chunks.map((c,index) => ({text:c.text,index,...(spans ? {byte_start:c.byte_start,byte_end:c.byte_end} : {})}));
+}
+
+/** Exact count for the local per-input limit, including special tokens. */
+export function exactLocalTokenCount(text: string): number | undefined {
+  const url = process.env.GBRAIN_EXACT_CHUNK_URL;
+  if (!url) return undefined;
+  const r = spawnSync('curl', ['--noproxy', '*', '-fsS', '--max-time', '30', '-H', 'Content-Type: application/json', '--data-binary', '@-', url.replace(/\/chunk\/?$/, '/tokenize')], {
+    input: JSON.stringify({content:text, add_special:true}),
+    encoding:'utf8', maxBuffer:128*1024*1024,
+  });
+  if (r.status !== 0) throw new Error('Local exact token count failed: ' + r.stderr);
+  return (JSON.parse(r.stdout) as {tokens:number[]}).tokens.length;
+}
+
 export function chunkProjectedText(stripped: string, opts?: ChunkOptions): TextChunk[] {
+  const exact = exactLocalChunks(stripped, opts?.maxTokens ?? 512, opts?.spans ?? false);
+  if (exact !== undefined) return exact;
   const chunkSize = opts?.chunkSize || 300;
   const chunkOverlap = opts?.chunkOverlap || 50;
   const maxChars = opts?.maxChars || 6000;

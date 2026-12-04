@@ -8,7 +8,7 @@ import type { ModalityMode } from '../query-intent.ts';
 import type { ExactLookupOpts } from '../exact-lookup.ts';
 import { type HybridRequest, vectorPoolMetaSink } from './request.ts';
 import type { StageTimer } from '../stage-timings.ts';
-import { type PostFusionOpts, embedQueryBounded, lazyQueryEmbedDeadline } from '../hybrid.ts';
+import { type PostFusionOpts, embedQueryBounded, lazyQueryEmbedDeadline, makeQueryEmbedDeadline } from '../hybrid.ts';
 import type { SearchOpts, SearchResult } from '../../types.ts';
 import { type VectorArm, pushVectorList } from '../fusion-lists.ts';
 import { buildRelationalArm } from '../relational-recall.ts';
@@ -22,6 +22,7 @@ import { resolveEffectiveRecency, resolveEffectiveSalience } from './effective-m
 import { searchSalvageEnabled } from '../token-budget.ts';
 import { isDatetimeInputError, warnOncePerProcess } from '../../utils.ts';
 import { withUrgentSearchConnections } from '../connection-budget.ts';
+import { planLocalQuery, usesLocalQueryTokenizer } from '../local-query-chunks.ts';
 
 export interface LexicalArms {
   earlyModality: ModalityMode;
@@ -242,7 +243,7 @@ export async function resolveModalityAndQueries(req: HybridRequest) {
   //
   // D9: image-modality skips expansion regardless of mode bundle.
   let queries = [query];
-  const expansionAllowed = resolvedMode.expansion && effectiveModality !== 'image';
+  const expansionAllowed = resolvedMode.expansion && effectiveModality !== 'image' && !opts?._localQueryParts;
   if (expansionAllowed && opts?.expandFn) {
     try {
       const expanded = await req.timer.stage('expansion', async () => opts.expandFn!(query));
@@ -454,6 +455,58 @@ export async function runVectorArms(
       opts?.queryEmbedFn
         ? Promise.resolve(opts.queryEmbedFn(q))
         : embedQueryBounded(q, embedOpts, embedDl());
+    // Long local queries are not expansion variants: each chunk is original
+    // user evidence. Use one bounded request per chunk (the local engine
+    // has one slot), preserving all semantic regions and avoiding a
+    // single-vector cache or first-chunk-only cosine re-score.
+    let localParts: string[] | null = null;
+    if (process.env.GBRAIN_EXACT_CHUNK_URL && !opts?.queryEmbedFn) {
+      try {
+        const model = resolvedCol.embeddingModel || (await import('../../ai/gateway.ts')).getEmbeddingModel();
+        if (usesLocalQueryTokenizer(model)) {
+          localParts = opts?._localQueryParts !== undefined
+            ? opts._localQueryParts
+            : await planLocalQuery(query, opts?._queryPrefix ?? '', model);
+        }
+      } catch (err) {
+        pushDegraded(degraded, isTimeoutError(err) ? 'embed_timeout' : 'embed_unavailable',
+          isTimeoutError(err) ? 'timeout' : 'provider_error');
+        return { vectorArms, queryEmbedding: null, imageQueryEmbedding, unifiedDone };
+      }
+    }
+    if (localParts) {
+      req.expansionApplied = false;
+      let embedded = 0;
+      let embedError: unknown;
+      for (const part of localParts) {
+        let embedding: Float32Array;
+        try {
+          embedding = await req.timer.stage('embed', () => embedQueryBounded(part, embedOpts, makeQueryEmbedDeadline()));
+          embedded++;
+        } catch (err) {
+          embedError ??= err;
+          continue;
+        }
+        try {
+          const list = await req.timer.stage('vector', () => engine.searchVector(embedding, searchOpts));
+          for (const r of list) r.modality ??= 'text';
+          pushVectorList(vectorArms, list, 'query_chunk');
+        } catch (err) {
+          rethrowCapabilityRefusal(err);
+          pushDegraded(degraded, 'vector_arm_failed', isTimeoutError(err) ? 'timeout' : 'provider_error');
+        }
+      }
+      if (embedded === 0) {
+        pushDegraded(degraded, isTimeoutError(embedError) ? 'embed_timeout' : 'embed_unavailable',
+          isTimeoutError(embedError) ? 'timeout' : 'provider_error');
+      } else if (embedded < localParts.length) {
+        pushDegraded(degraded, 'expansion_partial', 'variant_embed_failed');
+      }
+      if (vectorArms.length > 0 && effectiveModality === 'both' && imageVectorList !== null) {
+        pushVectorList(vectorArms, imageVectorList, 'image');
+      }
+      return { vectorArms, queryEmbedding: null, imageQueryEmbedding, unifiedDone };
+    }
     if (!searchSalvageEnabled()) {
       // ENG-7 kill switch (GBRAIN_SEARCH_SALVAGE=off): pre-wave
       // all-or-nothing fan-outs — one variant's failure abandons every

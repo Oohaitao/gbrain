@@ -55,7 +55,7 @@
 import type { SearchResult } from '../types.ts';
 import { decideKeywordArmWeight, type KeywordArmConfidenceDecision } from './arm-confidence.ts';
 
-export type VectorArmRole = 'original' | 'variant' | 'clause' | 'image';
+export type VectorArmRole = 'original' | 'variant' | 'clause' | 'query_chunk' | 'image';
 
 export interface VectorArm {
   list: SearchResult[];
@@ -185,6 +185,9 @@ export function composeFusionLists(input: ComposeFusionListsInput): FusionListEn
   const expansionWeight =
     budget === null || votingExpansionArms === 0 ? undefined : budget / votingExpansionArms;
 
+  // Exact chunks are all parts of the original query, not LLM expansions.
+  // Share ONE original-query vote budget, independent of document length.
+  const votingQueryChunks = arms.filter(a => a.role === 'query_chunk' && a.list.length > 0).length;
   const out: FusionListEntry[] = [];
   const seenByRole = new Map<VectorArmRole, number>();
   for (const arm of arms) {
@@ -193,6 +196,8 @@ export function composeFusionLists(input: ComposeFusionListsInput): FusionListEn
     const label = arm.role === 'original' ? 'vector' : arm.role === 'image' ? 'image' : `vector_${arm.role}#${n}`;
     if (arm.role === 'image') {
       out.push({ list: arm.list, k: imageK, arm: label });
+    } else if (arm.role === 'query_chunk' && votingQueryChunks > 0) {
+      out.push({ list: arm.list, k: textK, weight: 1 / votingQueryChunks, arm: label });
     } else if (isExpansionRole(arm.role) && expansionWeight !== undefined && arm.list.length > 0) {
       out.push({ list: arm.list, k: textK, weight: expansionWeight, arm: label });
     } else {

@@ -18,7 +18,7 @@
  * at runtime.
  */
 
-import { chunkText as recursiveChunk } from './recursive.ts';
+import { chunkText as recursiveChunk, exactLocalChunks } from './recursive.ts';
 import { buildQualifiedName } from './qualified-names.ts';
 import { MERGE_PROTECTED_SYMBOL_TYPES, declaresFunctionValue } from './def-types.ts';
 import { isModuleChunk, mergedRunSymbol, moduleChunkQualifiedName, moduleStatementSymbol } from './code-module-chunks.ts';
@@ -1078,6 +1078,9 @@ function capOversizedChunks(
   opts: CodeChunkOptions,
 ): CodeChunk[] {
   const cap = opts.maxChunkTokens ?? DEFAULT_MAX_CHUNK_TOKENS;
+  if (process.env.GBRAIN_EXACT_CHUNK_URL) {
+    return chunks.flatMap(c => (exactLocalChunks(c.text, Math.min(cap,512)) ?? []).map(part => ({...c,text:part.text}))).map((c,index)=>({...c,index}));
+  }
   if (!chunks.some((c) => estimateEmbedTokens(c.text) > cap)) return chunks;
   const out: CodeChunk[] = [];
   for (const c of chunks) {

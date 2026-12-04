@@ -28,6 +28,7 @@ import { isTimeoutError, pushDegraded } from './hybrid/degraded.ts';
 import { isMissingSchemaObject, warnOncePerProcess } from '../utils.ts';
 import { embedQuery } from '../embedding.ts';
 import { loadEmbeddingQueryPrefix } from './query-prefix.ts';
+import { planLocalQuery, usesLocalQueryTokenizer } from './local-query-chunks.ts';
 import { deferUntilResponse, registerBackgroundWorkDrainer } from '../background-work.ts';
 import { applyAliasHop, isExcludedIdentity, type IdentityTierOpts } from './alias-hop.ts';
 export { applyAliasHop, isExcludedIdentity, type IdentityTierOpts };
@@ -953,6 +954,9 @@ export interface HybridSearchOpts extends SearchOpts {
    * prepended to the text vector arm's query embeddings only.
    */
   _queryPrefix?: string;
+  /** INTERNAL: exact local query plan; null is the original single-vector path. */
+  _localQueryParts?: string[] | null;
+
   /** INTERNAL — the brain opted out of embedding (factEmbeddingDisabled), read once per request: keyword-only, no query embed. */
   _embeddingOptedOut?: boolean;
   /** INTERNAL — the op's per-request stage-timing collector (search/stage-timings.ts); absent = untimed. */
@@ -1220,7 +1224,27 @@ export async function hybridSearchCached(
   const embeddingOptedOut = opts?._embeddingOptedOut ?? await timer.stage('setup', () => factEmbeddingDisabled(engine));
   // Result caching is off (semanticResultCacheAvailable() === false): skip the
   // key/config setup entirely so the wrapper costs no round-trips of its own.
-  const semanticCache = semanticResultCacheAvailable()
+  // A multi-vector query cannot be keyed by a single semantic-cache vector.
+  // Plan once for the default local text column; the vector arm validates
+  // its actual model before using this plan. Tokenizer errors are handled by
+  // the vector arm, not as a cache hit or a clean miss.
+  let localQueryParts: string[] | null | undefined;
+  let localCacheUnsafe = false;
+  if (process.env.GBRAIN_EXACT_CHUNK_URL && !embeddingOptedOut &&
+      !opts?.queryEmbedFn && opts?.crossModal !== 'image' &&
+      (!opts?.embeddingColumn || opts.embeddingColumn === 'embedding')) {
+    try {
+      const { getEmbeddingModel } = await import('../ai/gateway.ts');
+      const model = getEmbeddingModel();
+      if (usesLocalQueryTokenizer(model)) {
+        localQueryParts = await planLocalQuery(query, queryPrefix, model);
+        localCacheUnsafe = localQueryParts !== null;
+      }
+    } catch {
+      localCacheUnsafe = true;
+    }
+  }
+  const semanticCache = !localCacheUnsafe && semanticResultCacheAvailable()
     ? await prepareSemanticCache(engine, query, opts, resolvedForCache, knobsHash, queryPrefix)
     : null;
   const skipCache = semanticCacheSkipped(opts, semanticCache);
@@ -1282,6 +1306,7 @@ export async function hybridSearchCached(
     // doesn't start a fresh 6s budget after the cache-lookup already spent it.
     _queryEmbedDeadline: queryEmbedDl,
     _queryPrefix: queryPrefix,
+    _localQueryParts: localQueryParts,
     _embeddingOptedOut: embeddingOptedOut,
     // #2952 — classify this search's telemetry record (emitted by the inner
     // function) with the cache-consult outcome. 'hit' already returned above,
