@@ -1,3 +1,6 @@
+import { localFactEmbeddingEnabled } from './local-embedding.ts';
+import { planLocalQuery } from '../search/local-query-chunks.ts';
+import type { FactQueryEmbedding } from '../search/fact-relevance.ts';
 /**
  * recall's `question` ranking (MEMORY_VERBS v1 additive field): active facts
  * (every fact with `include_expired`) ranked by relevance to the question instead of by recency, inside any
@@ -138,10 +141,11 @@ export function parseQuestionParam(p: Record<string, unknown>): string | null {
     throw invalidQuestionCall('question cannot be combined with supersessions: the supersession log is ordered by when facts were replaced, not ranked.',
       'Drop supersessions to rank active facts, or drop question to read the supersession log.', rest, 'The same recall without supersessions.');
   }
-  if (question.length > QUESTION_MAX_CHARS) {
-    throw invalidQuestionCall(`question is ${question.length} characters; the limit is ${QUESTION_MAX_CHARS}.`,
-      `Shorten question to at most ${QUESTION_MAX_CHARS} characters.`, { ...args, question: question.slice(0, QUESTION_MAX_CHARS) }, `The same recall with question cut to ${QUESTION_MAX_CHARS} characters.`,
-      { reason: 'question_too_long', detail: `max_chars=${QUESTION_MAX_CHARS} received_chars=${question.length}` });
+  const questionMax = localFactEmbeddingEnabled() ? 100_000 : QUESTION_MAX_CHARS;
+  if (question.length > questionMax) {
+    throw invalidQuestionCall(`question is ${question.length} characters; the limit is ${questionMax}.`,
+      `Shorten question to at most ${questionMax} characters.`, { ...args, question: question.slice(0, questionMax) }, `The same recall with question cut to ${questionMax} characters.`,
+      { reason: 'question_too_long', detail: `max_chars=${questionMax} received_chars=${question.length}` });
   }
   return question;
 }
@@ -153,12 +157,20 @@ async function admissionRule(engine: BrainEngine): Promise<QuestionAdmissionRule
 }
 
 /** One bounded query embedding for the question, or why there is none. */
-async function questionEmbedding(ctx: OperationContext, question: string): Promise<{ embedding: Float32Array | null; reason?: string }> {
+async function questionEmbedding(ctx: OperationContext, question: string): Promise<{ embedding: FactQueryEmbedding | null; reason?: string }> {
   const { factEmbeddingDisabled } = await import('../embedding-disabled.ts');
   if (await factEmbeddingDisabled(ctx.engine, ctx.config)) return { embedding: null, reason: (await import('../interop-notices.ts')).RECALL_KEYWORD_ONLY_OPTED_OUT };
   if (!isAvailable('embedding')) return { embedding: null, reason: 'keyword_only_no_embedding_provider' };
   try {
     const queryPrefix = await loadEmbeddingQueryPrefix(ctx.engine);
+    if (localFactEmbeddingEnabled()) {
+      const parts = await planLocalQuery(question, queryPrefix ?? '', getEmbeddingModel());
+      if (parts) {
+        const vectors: Float32Array[] = [];
+        for (const part of parts) vectors.push(await embedQueryBounded(part, queryPrefix ? { queryPrefix } : undefined, makeQueryEmbedDeadline()));
+        return { embedding: vectors };
+      }
+    }
     return { embedding: await embedQueryBounded(question, queryPrefix ? { queryPrefix } : undefined, makeQueryEmbedDeadline()) };
   } catch (error) {
     const timedOut = /deadline|timeout|abort/i.test(error instanceof Error ? `${error.name} ${error.message}` : String(error));
@@ -248,7 +260,7 @@ export async function rankFactsByQuestion(ctx: OperationContext, input: Question
         depth: { keyword: QUESTION_POOL_DEPTH, cosine: QUESTION_POOL_DEPTH, entity: QUESTION_POOL_DEPTH }, filters, cosineForAll: true,
         hnswIterativeScan: resolveHnswIterativeScan(ctx.engine, ctx.config), distinctiveTerms: true, literalFallback: true,
       }),
-      embedding ? countUncomparableFacts(ctx.engine, scope, filters, embedding.length) : [],
+      embedding ? countUncomparableFacts(ctx.engine, scope, filters, getEmbeddingDimensions()) : [],
       admissionRule(ctx.engine),
       readRecallSwitches(ctx.engine),
     ]);

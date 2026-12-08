@@ -476,12 +476,14 @@ export async function runVectorArms(
     }
     if (localParts) {
       req.expansionApplied = false;
+      const factVectors: Float32Array[] = [];
       let embedded = 0;
       let embedError: unknown;
       for (const part of localParts) {
         let embedding: Float32Array;
         try {
           embedding = await req.timer.stage('embed', () => embedQueryBounded(part, embedOpts, makeQueryEmbedDeadline()));
+          factVectors.push(embedding);
           embedded++;
         } catch (err) {
           embedError ??= err;
@@ -496,6 +498,7 @@ export async function runVectorArms(
           pushDegraded(degraded, 'vector_arm_failed', isTimeoutError(err) ? 'timeout' : 'provider_error');
         }
       }
+      if (factVectors.length) opts?.onFactQueryEmbeddings?.(factVectors);
       if (embedded === 0) {
         pushDegraded(degraded, isTimeoutError(embedError) ? 'embed_timeout' : 'embed_unavailable',
           isTimeoutError(embedError) ? 'timeout' : 'provider_error');

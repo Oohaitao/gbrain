@@ -1,3 +1,4 @@
+import type { FactQueryEmbedding } from '../search/fact-relevance.ts';
 import { searchAnswerFeedback } from '../feedback/record.ts';
 import { readSourceFreshness } from '../notifier/status.ts';
 import { recordRecallOutcome } from '../funnel.ts';
@@ -853,7 +854,7 @@ const search: Operation = {
 
 /** GST-2762: the query op's stages after retrieval, run over the rows without the keyless fill (first, with its notices) and again with them (queryFillPage). */
 function queryOpStages(ctx: OperationContext, p: Record<string, unknown>, queryText: string, { pageCap, timings, querySourceScope, excludePrivate, types, where, plan, queryEmbedding, resolving }: { pageCap: Parameters<typeof capVectorOnlyPages>[1];
-  timings: SearchTimings; querySourceScope: SourceScope; excludePrivate: boolean; types?: string[]; where?: ReturnType<typeof whereOpParam>; plan: EvidencePlan | null; queryEmbedding: Float32Array | null; resolving: ReturnType<typeof startEntityResolution> }) {
+  timings: SearchTimings; querySourceScope: SourceScope; excludePrivate: boolean; types?: string[]; where?: ReturnType<typeof whereOpParam>; plan: EvidencePlan | null; queryEmbedding: FactQueryEmbedding | null; resolving: ReturnType<typeof startEntityResolution> }) {
   return async (hits: SearchResult[], first: boolean) => {
     const { rows: primaryRows, meta: pageCapMeta } = capVectorOnlyPages(hits, pageCap);
     const declarations = new DeclarationMemo();
@@ -1042,7 +1043,7 @@ const query: Operation = {
     // cross-source mode (matches SearchOpts.sourceId contract).
     const typeFilter = await setup(() => reconcileTypeFilter(ctx, querySourceScope, excludePrivate, types));
     types = typeFilter.types;
-    let capturedMeta: HybridSearchMeta | null = null; let queryEmbedding: Float32Array | null = null; const resolving = startEntityResolution(ctx, queryText, { ...querySourceScope, excludePrivate }), searchDone = Promise.withResolvers<void>(), keywordCount = timings.overlap('keyword_count', startKeywordCount(ctx.engine, queryText, types, { excludePrivate, requireSafeChunks: ctx.remote !== false, ...querySourceScope, ...queryKeywordCountFilters(p, where) }, searchDone.promise)); // #9412: search's strict count, under the query's filters
+    let capturedMeta: HybridSearchMeta | null = null; let queryEmbedding: FactQueryEmbedding | null = null; const resolving = startEntityResolution(ctx, queryText, { ...querySourceScope, excludePrivate }), searchDone = Promise.withResolvers<void>(), keywordCount = timings.overlap('keyword_count', startKeywordCount(ctx.engine, queryText, types, { excludePrivate, requireSafeChunks: ctx.remote !== false, ...querySourceScope, ...queryKeywordCountFilters(p, where) }, searchDone.promise)); // #9412: search's strict count, under the query's filters
     const [explainPrep, pageCap] = await setup(() => Promise.all([prepareExplainTarget(ctx, p, querySourceScope, excludePrivate, 'query'), remotePageCap(ctx, p)]));
     // v0.32.x search-lite: route the query op through hybridSearchCached so
     // token budget and intent weighting apply at the operation boundary.
@@ -1086,7 +1087,7 @@ const query: Operation = {
       intentWeighting: typeof p.intent_weighting === 'boolean' ? (p.intent_weighting as boolean) : undefined,
       // v0.36 cross-modal routing param.
       crossModal: p.cross_modal as 'text' | 'image' | 'both' | 'auto' | undefined,
-      anyWordFill: true, onMeta: (m) => { capturedMeta = m; }, onQueryEmbedding: (e) => { queryEmbedding = e; },
+      anyWordFill: true, onMeta: (m) => { capturedMeta = m; }, onQueryEmbedding: (e) => { queryEmbedding = e; }, onFactQueryEmbeddings: (e) => { queryEmbedding = e; },
       // v0.36 (D15): per-call embedding column override. Resolver rejects
       // unknown names at hybrid entry with EmbeddingColumnNotRegisteredError;
       // the error surfaces back to the agent as the op error envelope.

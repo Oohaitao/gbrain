@@ -1,3 +1,5 @@
+import { localFactEmbeddingEnabled } from '../facts/local-embedding.ts';
+export type FactQueryEmbedding = Float32Array | readonly Float32Array[];
 /**
  * Question relevance for saved facts, shared by recall's `question` ranking
  * (src/core/facts/question-recall.ts) and the temporal fact reserve
@@ -273,19 +275,36 @@ function heldTerms(searched: string[], candidates: FactCandidate[]): string[] {
  * The bounded candidate pool for `question`. Throws on a database error
  * (callers choose fail-open or `unavailable`).
  */
-export async function collectFactCandidates(engine: BrainEngine, question: string, scope: FactPoolScope, queryEmbedding: Float32Array | null | undefined,
+export async function collectFactCandidates(engine: BrainEngine, question: string, scope: FactPoolScope, queryEmbedding: FactQueryEmbedding | null | undefined,
   opts: FactPoolOpts): Promise<FactPool> {
   const literal = opts.literalFallback === true && literalQuestion(question);
   const all = literal ? literalTerms(question) : contentTerms(question);
   const searched = opts.distinctiveTerms && all.length > MAX_QUERY_TERMS ? all.slice(-SEARCH_TERMS) : all.slice(0, MAX_QUERY_TERMS);
   const { where, params } = poolPredicate(scope, opts.filters);
-  const column = queryEmbedding?.length ? await factsEmbeddingColumn(engine) : null;
-  const cosine = !!column && (column.dims <= 0 || column.dims === queryEmbedding!.length);
+  const vectors = queryEmbedding instanceof Float32Array ? [queryEmbedding] : queryEmbedding ?? [];
+  const dimensions = vectors[0]?.length ?? 0;
+  const column = dimensions ? await factsEmbeddingColumn(engine) : null;
+  const cosine = !!column && (column.dims <= 0 || column.dims === dimensions);
+  const local = cosine && localFactEmbeddingEnabled(getEmbeddingModel(), dimensions);
   const armParams = (extra: unknown[]) => [...params, ...extra];
-  const vec = cosine ? { lit: `[${Array.from(queryEmbedding!).join(',')}]`, cast: column!.type === 'halfvec' ? '::halfvec' : '::vector' } : null;
+  const literals = vectors.map(v => `[${Array.from(v).join(',')}]`);
+  const vec = cosine ? { lit: local ? literals : literals[0], cast: column!.type === 'halfvec' ? '::halfvec' : '::vector' } : null;
   const n = params.length;
-  const simParams = vec ? [vec.lit, getEmbeddingModel(), queryEmbedding!.length] : [];
-  const simSql = vec ? `CASE WHEN ${comparable(`$${n + 2}`, `$${n + 3}`)} THEN 1 - (f.embedding <=> $${n + 1}${vec.cast}) END AS similarity` : 'NULL::float8 AS similarity';
+  const model = `$${n + 2}`, dims = `$${n + 3}`;
+  const simParams = vec ? [vec.lit, getEmbeddingModel(), dimensions] : [];
+  // Score the best matching child against every query part, once per parent.
+  // The same authorized fact predicate applies to all arms; no child text is
+  // returned independently of its parent. A chunk hit never creates a new Fact.
+  const childCurrent = `c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=${model}`;
+  const localSimilarity = vec && local ? `CASE WHEN f.embedding_model=${model} AND f.embedded_text_hash=md5(f.fact)
+    AND ${dims}::int=256 THEN GREATEST(
+      (SELECT max(1-(f.embedding <=> q.v${vec.cast})) FROM unnest($${n+1}::text[]) AS q(v)
+        WHERE f.embedding IS NOT NULL),
+      (SELECT max(1-(c.embedding <=> q.v::halfvec)) FROM fact_embedding_chunks c
+        CROSS JOIN unnest($${n+1}::text[]) AS q(v) WHERE ${childCurrent})
+    ) END` : null;
+  const simSql = localSimilarity ? `${localSimilarity} AS similarity`
+    : vec ? `CASE WHEN ${comparable(model, dims)} THEN 1 - (f.embedding <=> $${n + 1}${vec.cast}) END AS similarity` : 'NULL::float8 AS similarity';
   const allSim = vec && opts.cosineForAll;
   const found = new Map<number, FactCandidate>();
   const add = (rows: Array<FactCandidate & { similarity?: number | null }>, entity = false) => {
@@ -311,6 +330,10 @@ export async function collectFactCandidates(engine: BrainEngine, question: strin
   const nearest = async (): Promise<Row[]> => {
     if (!vec) return [];
     const p = armParams(simParams);
+    if (local) return engine.executeRaw<Row>(
+      `SELECT * FROM (SELECT ${COLS}, ${simSql} FROM facts f WHERE ${where}
+        AND f.embedding_model=${model} AND f.embedded_text_hash=md5(f.fact)) ranked
+        WHERE similarity IS NOT NULL ORDER BY similarity DESC, id DESC LIMIT $${p.length+1}`, [...p, opts.depth.cosine]);
     const sql = `SELECT ${COLS}, ${simSql} FROM facts f WHERE ${where} AND f.embedding IS NOT NULL AND f.embedding_model = $${n + 2}${column!.dims > 0 ? '' : ` AND vector_dims(f.embedding) = $${n + 3}`}
        ORDER BY f.embedding <=> $${n + 1}${vec.cast} LIMIT $${p.length + 1}`;
     const bound = [...p, opts.depth.cosine];
@@ -376,7 +399,10 @@ export async function countUncomparableFacts(engine: BrainEngine, scope: FactPoo
   const declared = column.dims === dims;
   const active = filters?.includeExpired ? '' : ' AND f.expired_at IS NULL';
   // Cheap candidates first (idx_facts_unembedded, idx_facts_embedding_model), then the read policy on those rows only.
-  const uncomparable = declared
+  const local = localFactEmbeddingEnabled(getEmbeddingModel(), dims);
+  const uncomparable = local ? `SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[]) ${active} AND NOT (
+    f.embedding_model IS NOT DISTINCT FROM ${model} AND f.embedded_text_hash IS NOT DISTINCT FROM md5(f.fact) AND
+    (f.embedding IS NOT NULL OR EXISTS (SELECT 1 FROM fact_embedding_chunks c WHERE c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=${model})))` : declared
     ? `SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[])${active} AND (f.embedding IS NULL OR f.embedded_text_hash IS DISTINCT FROM md5(f.fact))
        UNION SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[])${active} AND (f.embedding_model IS NULL OR f.embedding_model < ${model} OR f.embedding_model > ${model})`
     : `SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[])${active} AND NOT (${comparable(model, `$${params.length + 2}`)})`;

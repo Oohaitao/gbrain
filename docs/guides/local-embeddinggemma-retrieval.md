@@ -91,3 +91,45 @@ local CPU adapter (default http://127.0.0.1:30080, override with
 preservation, all embeddings, short Chinese retrieval, whole-document
 multi-vector retrieval, and page-grouped evidence. It does not migrate or
 write the production brain.
+
+## Local Fact embeddings (schema v349)
+
+The local 256-dimensional profile uses the same exact tokenizer for saved
+facts. A short fact keeps its existing single vector; a long fact keeps its
+complete original in `facts.fact`, with one vector per exact chunk in
+`fact_embedding_chunks`. The chunk rows store byte spans, actual token
+counts, the parent text hash and the model identity. Deleting the parent
+cascades; changing the fact invalidates the old vectors immediately.
+The table is derived data, not another authority or another collection of
+facts. Existing source, visibility, trust, validity and withdrawal rules
+continue to govern retrieval.
+
+`remember` prepares long-fact vectors outside the transaction and publishes
+them with the original Fact. Other imported/extracted facts that have no
+embedding are handled by the existing maintenance/backfill path. The
+same backfill now accepts oversized local facts, checks the real tokenizer,
+and writes the complete vector set atomically. Long facts intentionally have
+no representative single vector in `facts.embedding`: native whole-claim
+cosine dedup/supersession is not inferred from one matching fragment.
+Exact fingerprint dedup remains unchanged.
+
+Fact question recall and the query facts arm reuse all original query
+vectors and score each fact by its strongest query/chunk cosine, combined
+with the native keyword/entity ranking. The scoped parent is returned once,
+with its original text, subject to existing response budgets. The local
+profile uses exact scoped cosine aggregation (not an ANN-only candidate
+pool), suitable for the current personal knowledge base. HNSW exists on
+the derived vector table for future large-corpus optimization.
+`recall --question` accepts up to 100,000 characters in this local profile;
+other embedding providers retain their existing contract.
+
+Historical backfill (one source at a time, local inference):
+```sh
+gbrain embed --stale --facts --source default --dry-run --json
+gbrain embed --stale --facts --source default --yes --max-cost-usd 0 --max-facts 100 --batch-size 4 --budget-ms 60000 --json
+```
+
+The v349 migration marks the old local single-vector signatures stale once
+so historical rows can be measured with the exact tokenizer. No original
+Fact text is changed. Native withdrawal, expiration and audit exclusions
+still apply to the historical backfill.

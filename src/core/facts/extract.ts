@@ -833,7 +833,9 @@ export async function extractFactsFromTurnWithOutcome(
     try {
       if (embedFacts) {
         embeddingModel = input.embedding?.model ?? getEmbeddingModel();
-        embedding = await embedOne(factText, { abortSignal: input.abortSignal, inputType: 'document', embeddingModel,
+        const { localFactEmbeddingEnabled, splitLocalFact } = await import('./local-embedding.ts');
+        const parts = localFactEmbeddingEnabled(embeddingModel, input.embedding?.dimensions) ? await splitLocalFact(factText, input.abortSignal) : null;
+        if (!parts || parts.length === 1) embedding = await embedOne(parts?.[0].text ?? factText, { abortSignal: input.abortSignal, inputType: 'document', embeddingModel,
           ...(input.embedding ? { embeddingModel: input.embedding.model, dimensions: input.embedding.dimensions } : {}) });
       }
     } catch (err) {

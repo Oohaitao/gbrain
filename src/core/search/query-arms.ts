@@ -1,3 +1,4 @@
+import type { FactQueryEmbedding } from './fact-relevance.ts';
 /**
  * The `query` op's post-retrieval arms, applied after hybrid search and the
  * declared-name fan-out, before the CRAG grade: entity anchoring
@@ -18,7 +19,7 @@ import { applyFactsArm, applyFactsBlock, applyFactSourcePages, applyTemporalFact
 import { type StageTimer, UNTIMED } from './stage-timings.ts';
 
 export async function applyQueryArms(engine: BrainEngine, p: Record<string, unknown>, query: string, results: SearchResult[],
-  scope: PageReadScope & { filtered: boolean; evidencePlan: boolean; evidenceBudget?: number; remote: boolean; queryEmbedding: Float32Array | null; rowCap: () => Promise<number>; timer?: StageTimer }): Promise<SearchResult[]> {
+  scope: PageReadScope & { filtered: boolean; evidencePlan: boolean; evidenceBudget?: number; remote: boolean; queryEmbedding: FactQueryEmbedding | null; rowCap: () => Promise<number>; timer?: StageTimer }): Promise<SearchResult[]> {
   const timer = scope.timer ?? UNTIMED;
   const anchored = await timer.stage('anchoring', () => anchorOpResults(engine, p, query, results, scope));
   return timer.stage('facts_arm', () => applyFactsStage(engine, p, query, anchored, scope));

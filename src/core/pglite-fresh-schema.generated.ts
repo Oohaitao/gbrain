@@ -1,5 +1,5 @@
 // Generated from full legacy PGLite replays. Regenerate with bun run build:pglite-fresh-schema.
-export const PGLITE_FRESH_SCHEMA_VERSION = 348;
+export const PGLITE_FRESH_SCHEMA_VERSION = 349;
 export const PGLITE_FRESH_SCHEMA_TEMPLATE = `SET LOCAL check_function_bodies = off;
 
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
@@ -3025,6 +3025,19 @@ CREATE TABLE public."extract_rollup_7d" (
   halt_reasons jsonb DEFAULT '{}'::jsonb NOT NULL
 );
 
+CREATE TABLE public."fact_embedding_chunks" (
+  fact_id bigint NOT NULL,
+  chunk_index integer NOT NULL,
+  byte_start integer NOT NULL,
+  byte_end integer NOT NULL,
+  token_count integer NOT NULL,
+  fact_hash text NOT NULL,
+  embedding_model text NOT NULL,
+  embedding halfvec(256) NOT NULL
+);
+
+ALTER TABLE public."fact_embedding_chunks" ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE public."fact_purges" (
   source_id text NOT NULL,
   visibility text NOT NULL,
@@ -5358,7 +5371,7 @@ INSERT INTO public.config (key, value) VALUES ('engine', 'pglite');
 
 INSERT INTO public.config (key, value) VALUES ('trust.backfill_completed_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
 
-INSERT INTO public.config (key, value) VALUES ('version', '348');
+INSERT INTO public.config (key, value) VALUES ('version', '349');
 
 INSERT INTO public.config (key, value) VALUES ('write_gate.scan_baseline', jsonb_set('{"until":{"facts":0,"pages":0,"takes":0,"timeline_entries":0}}'::jsonb, '{detector_version}', to_jsonb(__WRITE_GATE_DETECTOR_VERSION__))::text);
 
@@ -5585,6 +5598,8 @@ ALTER TABLE public.extract_atoms_page_state ADD CONSTRAINT extract_atoms_page_st
 ALTER TABLE public.extract_atoms_transcript_state ADD CONSTRAINT extract_atoms_transcript_state_pkey PRIMARY KEY (source_id, file_path, content_hash);
 
 ALTER TABLE public.extract_rollup_7d ADD CONSTRAINT extract_rollup_7d_pkey PRIMARY KEY (kind, source_id, day);
+
+ALTER TABLE public.fact_embedding_chunks ADD CONSTRAINT fact_embedding_chunks_pkey PRIMARY KEY (fact_id, chunk_index);
 
 ALTER TABLE public.fact_purges ADD CONSTRAINT fact_purges_pkey PRIMARY KEY (source_id, visibility, subject, fact_hash);
 
@@ -6550,6 +6565,8 @@ CREATE INDEX idx_eval_capture_failures_ts ON public.eval_capture_failures USING 
 
 CREATE INDEX idx_extract_rollup_7d_day ON public.extract_rollup_7d USING btree (day);
 
+CREATE INDEX idx_fact_embedding_chunks_hnsw ON public.fact_embedding_chunks USING hnsw (embedding halfvec_cosine_ops);
+
 CREATE INDEX idx_facts_belief_stream ON public.facts USING btree (source_id, source_markdown_slug) WHERE (expired_at IS NULL);
 
 CREATE INDEX idx_facts_context_head ON public.facts USING btree (source_id, md5(split_part(context, ' — '::text, 1))) WHERE (source_markdown_slug IS NULL);
@@ -7097,6 +7114,8 @@ ALTER TABLE public.entity_identities ADD CONSTRAINT entity_identities_page_id_fk
 ALTER TABLE public.extract_atoms_page_state ADD CONSTRAINT extract_atoms_page_state_page_id_fkey FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE;
 
 ALTER TABLE public.extract_atoms_page_state ADD CONSTRAINT extract_atoms_page_state_source_incarnation_fkey FOREIGN KEY (source_incarnation) REFERENCES sources(incarnation) ON DELETE CASCADE;
+
+ALTER TABLE public.fact_embedding_chunks ADD CONSTRAINT fact_embedding_chunks_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts(id) ON DELETE CASCADE;
 
 ALTER TABLE public.fact_purges ADD CONSTRAINT fact_purges_source_id_fkey FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE;
 

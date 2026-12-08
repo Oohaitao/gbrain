@@ -153,7 +153,10 @@ export async function writeSingleFact(
   if (!await factEmbeddingDisabled(engine) && isAvailable('embedding')) {
     try {
       embeddingModel = getEmbeddingModel();
-      embedding = await embedOne(factText, { embeddingModel, inputType: 'document' });
+      const { localFactEmbeddingEnabled, splitLocalFact } = await import('./local-embedding.ts');
+      const parts = localFactEmbeddingEnabled(embeddingModel) ? await splitLocalFact(factText) : null;
+      if (parts && parts.length > 1) degradedDedup = true;
+      else embedding = await embedOne(parts?.[0].text ?? factText, { embeddingModel, inputType: 'document' });
     } catch {
       degradedDedup = true;
     }

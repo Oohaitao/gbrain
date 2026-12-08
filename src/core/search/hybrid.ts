@@ -978,6 +978,8 @@ export interface HybridSearchOpts extends SearchOpts {
   queryEmbedFn?: (text: string) => Float32Array | Promise<Float32Array>;
   /** Receives the text query embedding the vector arm used (not called on keyword-only or cached paths). */
   onQueryEmbedding?: (embedding: Float32Array) => void;
+  /** All original local query vectors for the independent facts arm. */
+  onFactQueryEmbeddings?: (embeddings: Float32Array[]) => void;
 
   /**
    * INTERNAL — cache-consult outcome threaded from `hybridSearchCached` into

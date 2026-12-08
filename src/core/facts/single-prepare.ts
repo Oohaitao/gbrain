@@ -1,3 +1,4 @@
+import { localFactEmbeddingEnabled, embedLocalFact, type EmbeddedFactChunk } from './local-embedding.ts';
 import type { BrainEngine, FactAttribution, FactRow } from '../engine.ts';
 import { verbError, type OperationError } from '../ops/contract.ts';
 import { isAvailable, embedOne, getEmbeddingModel } from '../ai/gateway.ts';
@@ -40,7 +41,7 @@ const EMBED_RESERVE_MS = 5_000;
  * the no-vector fallback like any embed failure; without it a slow embedder let the budget's abort win, the attempt was
  * charged, and the write ended `preparation_stalled` with nothing saved. The caller's own abort still propagates.
  */
-export async function prepareFactEmbedding(fact: string, signal?: AbortSignal, disabled = false, deadlineAt?: number): Promise<{ embedding: Float32Array | null; embedding_model: string | null; degraded: boolean }> {
+export async function prepareFactEmbedding(fact: string, signal?: AbortSignal, disabled = false, deadlineAt?: number): Promise<{ embedding: Float32Array | null; embedding_model: string | null; degraded: boolean; chunks?: EmbeddedFactChunk[] }> {
   signal?.throwIfAborted();
   const remaining = deadlineAt === undefined ? Infinity : deadlineAt - Date.now();
   const embedMs = remaining - Math.min(EMBED_RESERVE_MS, Math.floor(remaining / 4));
@@ -48,6 +49,11 @@ export async function prepareFactEmbedding(fact: string, signal?: AbortSignal, d
     try {
       const model = getEmbeddingModel();
       const abortSignal = Number.isFinite(embedMs) ? AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(embedMs)]) : signal;
+      if (localFactEmbeddingEnabled(model)) {
+        const chunks = await embedLocalFact(fact, abortSignal);
+        return { embedding: chunks.length === 1 ? chunks[0].embedding : null, embedding_model: model,
+          degraded: chunks.length > 1, chunks: chunks.length > 1 ? chunks : undefined };
+      }
       return { embedding: await embedOne(fact, { abortSignal, embeddingModel: model, inputType: 'document' }), embedding_model: model, degraded: false };
     } catch { signal?.throwIfAborted(); }
   }

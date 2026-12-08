@@ -1,6 +1,7 @@
 import type { BrainEngine } from '../engine.ts';
 import { AUDIT_ROW_SOURCES } from './audit-sources.ts';
 import { EMBED_MAX_CHARS } from '../ai/embed-batch-plan.ts';
+import { localFactEmbeddingEnabled } from './local-embedding.ts';
 import { estimateTokens } from '../chunkers/token-estimate.ts';
 
 // GST-2346: the withdrawal subjects that cover a fact (access/member-facts.ts withdrawalCoversFactSql): a fact on a member
@@ -26,8 +27,13 @@ export const eligibleFactEmbedding = `${retainedFactEmbedding}
   AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.source_id=f.source_id
     AND p.slug=f.source_markdown_slug AND p.deleted_at IS NOT NULL)`;
 
-export const staleFactEmbedding = `(f.embedding IS NULL OR f.embedding_model IS DISTINCT FROM $3
-  OR f.embedded_text_hash IS DISTINCT FROM md5(f.fact) OR vector_dims(f.embedding)<>$4::int)`;
+export const missingFactEmbedding = `(f.embedding IS NULL AND NOT (
+  $3='llama-server:embeddinggemma-2' AND $4::int=256 AND EXISTS
+  (SELECT 1 FROM fact_embedding_chunks c WHERE c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=$3)))`;
+
+export const staleFactEmbedding = `(${missingFactEmbedding}
+  OR f.embedding_model IS DISTINCT FROM $3 OR f.embedded_text_hash IS DISTINCT FROM md5(f.fact)
+  OR vector_dims(f.embedding)<>$4::int)`;
 
 /**
  * #6975: the fact is longer than the text embed() sends (EMBED_MAX_CHARS UTF-16 code units),
@@ -36,7 +42,8 @@ export const staleFactEmbedding = `(f.embedding IS NULL OR f.embedding_model IS 
  * length is code points plus one per astral character; octet_length bounds it from above.
  */
 export const partiallyEmbeddedFact = `(octet_length(f.fact) > ${EMBED_MAX_CHARS}
-  AND length(f.fact) + length(regexp_replace(f.fact, '[^\\U00010000-\\U0010FFFF]', '', 'g')) > ${EMBED_MAX_CHARS})`;
+  AND length(f.fact) + length(regexp_replace(f.fact, '[^\\U00010000-\\U0010FFFF]', '', 'g')) > ${EMBED_MAX_CHARS}
+  AND NOT EXISTS (SELECT 1 FROM fact_embedding_chunks c WHERE c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=f.embedding_model))`;
 
 export async function countStaleFactEmbeddings(engine: Pick<BrainEngine, 'executeRaw'>, model: string, dimensions: number, sourceId?: string) {
   const [row] = await engine.executeRaw<{ count: number; chars: string }>(`SELECT count(*)::int AS count,
@@ -60,6 +67,7 @@ export const OVERSIZED_FACT_FIX = 'A skipped fact stays stale, with its text unc
  */
 export async function readOversizedStaleFacts(engine: Pick<BrainEngine, 'executeRaw'>,
   opts: { sourceId?: string; model: string; dims: number; maxTokens: number }): Promise<OversizedFact[]> {
+  if (localFactEmbeddingEnabled(opts.model, opts.dims)) return [];
   const rows = await engine.executeRaw<{ id: string; source_id: string; slug: string | null; fact: string }>(
     `SELECT f.id::text, f.source_id, f.source_markdown_slug AS slug, f.fact FROM facts f
       WHERE ($1::text IS NULL OR f.source_id = $1) AND ${eligibleFactEmbedding} AND ${staleFactEmbedding}

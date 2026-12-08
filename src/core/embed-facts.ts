@@ -15,6 +15,7 @@ import { readFix } from './ops/op-fix.ts';
 import { validateEmbedFactsOptions, type EmbedFactsOptions } from './embed-facts-options.ts';
 import { AUDIT_ROW_SOURCES } from './facts/audit-sources.ts';
 import { resolveMaxChunkTokens } from './embedding-input-limit.ts';
+import { localFactEmbeddingEnabled, splitLocalFact, installLocalFactChunks, type FactChunk } from './facts/local-embedding.ts';
 import { estimateTokens } from './chunkers/token-estimate.ts';
 import { eligibleFactEmbedding, staleFactEmbedding, readOversizedStaleFacts, oversizedFactLine, OVERSIZED_FACT_FIX } from './facts/embedding-identity.ts';
 
@@ -62,7 +63,7 @@ export async function embedStaleFacts(engine: BrainEngine, opts: EmbedFactsOpts,
   const { signal: externalSignal, assertOwned, migrationDrain, ...wireOptions } = opts;
   opts = { ...validateEmbedFactsOptions(wireOptions), signal: migrationDrain?.signal ?? externalSignal,
     assertOwned: migrationDrain?.assertOwned ?? assertOwned };
-  const batchSize = opts.batchSize ?? 100;
+  const batchSize = opts.batchSize ?? (localFactEmbeddingEnabled() ? 4 : 100);
   const budgetMs = migrationDrain ? undefined : opts.budgetMs ?? 60_000;
   const dryRun = opts.dryRun === true || opts.yes !== true;
   const verified = currentVerifiedLocalWriter();
@@ -99,6 +100,7 @@ export async function embedStaleFacts(engine: BrainEngine, opts: EmbedFactsOpts,
   const initial = await census();
   const maxFacts = migrationDrain ? initial.count : opts.maxFacts ?? 100;
   const maxTokens = resolveMaxChunkTokens();
+  const local = localFactEmbeddingEnabled(model, dims);
   const refused = async () => {
     const rows = await readOversizedStaleFacts(engine, { sourceId: opts.sourceId, model, dims, maxTokens });
     result.refused_oversized = rows.length;
@@ -156,12 +158,16 @@ export async function embedStaleFacts(engine: BrainEngine, opts: EmbedFactsOpts,
        ORDER BY f.id LIMIT $7`, [...params, afterId, initial.lastId, Math.min(batchSize, maxFacts - result.attempted)]);
     if (!batch.length) break;
     const lastId = batch[batch.length - 1].id;
-    const fitting = batch.filter(row => estimateTokens(row.fact) <= maxTokens);
+    const fitting = local ? batch : batch.filter(row => estimateTokens(row.fact) <= maxTokens);
     if (!fitting.length) { afterId = lastId; continue; }
     result.attempted += fitting.length;
     try {
       signal.throwIfAborted();
-      const inputCeiling = fitting.reduce((sum, row) => sum + Math.max(1, Buffer.byteLength(row.fact, 'utf8')), 0);
+      const groups: FactChunk[][] = local
+        ? await Promise.all(fitting.map(row => splitLocalFact(row.fact, signal)))
+        : fitting.map(row => [{ text: row.fact, byte_start: 0, byte_end: Buffer.byteLength(row.fact), tokens: 0 }]);
+      const inputs = groups.flatMap(group => group.map(c => c.text));
+      const inputCeiling = inputs.reduce((sum, text) => sum + Math.max(1, Buffer.byteLength(text, 'utf8')), 0);
       const vectors = await withAIInvocationGuard(async call => {
         signal.throwIfAborted();
         if (call.kind !== 'embedding') throw new Error('Fact backfill permits embedding calls only');
@@ -178,11 +184,11 @@ export async function embedStaleFacts(engine: BrainEngine, opts: EmbedFactsOpts,
           if (!usage) result.cost_estimated = true;
           tracker.record({ modelId: call.model, reservation, kind: 'embed', inputTokens: usage?.inputTokens ?? inputCeiling, outputTokens: 0 });
         } };
-      }, () => embed(fitting.map(row => row.fact), {
+      }, () => embed(inputs, {
         abortSignal: signal, embeddingModel: model, dimensions: dims, inputType: 'document',
       }), { inherit: true });
       signal.throwIfAborted();
-      if (vectors.length !== fitting.length || vectors.some(vector =>
+      if (vectors.length !== inputs.length || vectors.some(vector =>
         vector.length !== dims || !vector.every(Number.isFinite))) {
         throw new Error('Embedding provider returned an incomplete or invalid fact batch');
       }
@@ -198,13 +204,16 @@ export async function embedStaleFacts(engine: BrainEngine, opts: EmbedFactsOpts,
           throw new Error('Embedding model changed during fact backfill; rerun the scoped preview');
         }
         let count = 0;
+        let offset = 0;
         for (let i = 0; i < fitting.length; i++) {
           signal.throwIfAborted();
+          const chunks = groups[i].map(c => ({ ...c, embedding: vectors[offset++] }));
           const rows = await tx.executeRaw(
             `UPDATE facts f SET embedding=$7::${shape.columnType}, embedded_at=now(),
              embedding_model=$3,embedded_text_hash=md5(f.fact)
              WHERE ${eligible} AND f.id=$5::bigint AND f.xmin::text=$6 RETURNING f.id::text`,
-            [...params, fitting[i].id, fitting[i].version, `[${Array.from(vectors[i]).join(',')}]`]);
+            [...params, fitting[i].id, fitting[i].version, `[${Array.from(chunks[0].embedding).join(',')}]`]);
+          if (local && rows.length) await installLocalFactChunks(tx, fitting[i].id, fitting[i].fact, chunks);
           count += rows.length;
         }
         signal.throwIfAborted();

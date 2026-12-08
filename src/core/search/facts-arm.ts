@@ -1,3 +1,4 @@
+import type { FactQueryEmbedding } from './fact-relevance.ts';
 /**
  * Facts arm for `query` (`search.query_facts_arm`, default on; gates in
  * docs/eval/decisions/query-facts-arm/). A correction saved with `remember`
@@ -197,7 +198,7 @@ async function poolScope(engine: BrainEngine, scope: FactsArmScope): Promise<Fac
 const day = (v: Date | string | null) => (v ? new Date(v).toISOString().slice(0, 10) : null);
 
 /** The active facts that match `query`, newest valid_from first (at most MAX_FACT_ROWS). */
-export async function matchQueryFacts(engine: BrainEngine, query: string, scope: FactsArmScope, queryEmbedding?: Float32Array | null): Promise<FactCandidate[]> {
+export async function matchQueryFacts(engine: BrainEngine, query: string, scope: FactsArmScope, queryEmbedding?: FactQueryEmbedding | null): Promise<FactCandidate[]> {
   const { candidates } = await collectFactCandidates(engine, query, await poolScope(engine, scope), queryEmbedding, { depth: { keyword: 50, cosine: 10, entity: MAX_FACT_ROWS } });
   const terms = queryTerms(query);
   const matched = (c: FactCandidate) => { const haystack = `${c.fact} ${c.entity_slug ?? ''}`.toLowerCase(); return terms.filter(t => haystack.includes(t)).length; };
@@ -284,7 +285,7 @@ export interface FactsArmOpts extends FactsArmScope {
   /** The caller's page read policy: a fact's entity page is named (`page_slug`) only when the caller may read it. */
   readScope?: PageReadScope;
   tokenBudget?: number;
-  queryEmbedding?: Float32Array | null;
+  queryEmbedding?: FactQueryEmbedding | null;
   /** The caller's row count (explicit limit or the mode's default), read only when a fact matches. */
   rowCap?: () => Promise<number>;
 }

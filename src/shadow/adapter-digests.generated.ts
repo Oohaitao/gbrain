@@ -101,7 +101,7 @@ export const ADAPTER_FILE_DIGESTS: ReadonlyArray<readonly [string, string]> = [
 
   ["store-members/persistence.ts", "1b0b21957728dc5ef7ad9afa5043af8927acb872082a7550ff67022bee247167"],
 
-  ["store-members/private-provenance.ts", "3ca1266b124c264245feda8d934786cc2d5e09cd5833f5644e8023e78fa8a351"],
+  ["store-members/private-provenance.ts", "6ec2de1f94b8fc0cb8dbe28e243aa5d347bab4a4445ed53385e42bda871fcf91"],
 
   ["store-members/raw-files.ts", "05d7dbee44cffed92cf8bfe5ef4b7be2cd3ef71cb5bafdcf99e104e98809361b"],
 
