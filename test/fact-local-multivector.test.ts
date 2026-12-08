@@ -30,7 +30,7 @@ afterAll(async () => {
   else process.env.GBRAIN_EXACT_CHUNK_URL = prior;
 });
 test('child vectors match an authorized fact once and return its original text', async () => {
-  const scope = { sourceId: 'default' };
+  const scope = { sourceId: 'default', worldOnly: false, excludePrivate: false };
   const opts = { depth: { keyword: 10, cosine: 10, entity: 10 }, cosineForAll: true };
   const result = await collectFactCandidates(e, 'unrelated phrase', scope, [vector(1), vector(0)], opts);
   expect(result.candidates.filter(r => r.id === id)).toHaveLength(1);
@@ -44,7 +44,7 @@ test('child vectors match an authorized fact once and return its original text',
 test('editing invalidates child vectors; deleting the parent cascades', async () => {
   await e.executeRaw('UPDATE facts SET fact=$2 WHERE id=$1', [id, 'A changed fact.']);
   expect((await countStaleFactEmbeddings(e, LOCAL_FACT_MODEL, 256, 'default')).count).toBe(1);
-  const result = await collectFactCandidates(e, 'unrelated phrase', { sourceId: 'default' }, vector(1), { depth: { keyword: 10, cosine: 10, entity: 10 } });
+  const result = await collectFactCandidates(e, 'unrelated phrase', { sourceId: 'default', worldOnly: false, excludePrivate: false }, vector(1), { depth: { keyword: 10, cosine: 10, entity: 10 } });
   expect(result.candidates.some(r => r.id === id)).toBe(false);
   await e.executeRaw('DELETE FROM facts WHERE id=$1', [id]);
   expect(await e.executeRaw('SELECT fact_id FROM fact_embedding_chunks WHERE fact_id=$1', [id])).toEqual([]);
