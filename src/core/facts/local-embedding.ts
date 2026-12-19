@@ -1,22 +1,25 @@
 import type { BrainEngine } from '../engine.ts';
 import { embed, getEmbeddingDimensions, getEmbeddingModel } from '../ai/gateway.ts';
-import { usesLocalQueryTokenizer } from '../search/local-query-chunks.ts';
+import { localChunkMaxTokens, localChunkOverlap, usesLocalQueryTokenizer } from '../search/local-query-chunks.ts';
 import { EMBED_MAX_CHARS } from '../ai/embed-batch-plan.ts';
 
 export const LOCAL_FACT_MODEL = 'llama-server:embeddinggemma-2';
 export function localFactEmbeddingEnabled(model?: string, dims?: number): boolean {
-  try { return usesLocalQueryTokenizer(model ?? getEmbeddingModel()) && (dims ?? getEmbeddingDimensions()) === 256; }
-  catch { return false; }
+  try {
+    const d = dims ?? getEmbeddingDimensions();
+    return usesLocalQueryTokenizer(model ?? getEmbeddingModel()) && (d === 256 || d === 768);
+  } catch { return false; }
 }
 export interface FactChunk { text: string; byte_start: number; byte_end: number; tokens: number }
 export interface EmbeddedFactChunk extends FactChunk { embedding: Float32Array }
 
 export async function splitLocalFact(fact: string, signal?: AbortSignal): Promise<FactChunk[]> {
-  let cap = 512;
+  const maxTokens = localChunkMaxTokens();
+  let cap = maxTokens;
   for (;;) {
     const response = await fetch(process.env.GBRAIN_EXACT_CHUNK_URL!, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: fact, max_tokens: cap, overlap: 50 }),
+      body: JSON.stringify({ text: fact, max_tokens: cap, overlap: localChunkOverlap(cap) }),
       signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]),
     });
     if (!response.ok) throw new Error(`fact tokenizer HTTP ${response.status}`);
@@ -26,7 +29,7 @@ export async function splitLocalFact(fact: string, signal?: AbortSignal): Promis
     if (chunks[0].byte_start !== 0 || chunks.at(-1)!.byte_end !== bytes.length ||
         chunks.some((c, i) => bytes.subarray(c.byte_start, c.byte_end).toString('utf8') !== c.text ||
           (i > 0 && c.byte_start > chunks[i-1].byte_end))) throw new Error('fact tokenizer did not cover original text');
-    if (chunks.every(c => c.tokens <= 512 && c.text.length <= EMBED_MAX_CHARS)) return chunks;
+    if (chunks.every(c => c.tokens <= maxTokens && c.text.length <= EMBED_MAX_CHARS)) return chunks;
     cap = Math.floor(cap / 2);
     if (cap < 64) throw new Error('fact cannot fit local embedding input');
   }
@@ -34,8 +37,9 @@ export async function splitLocalFact(fact: string, signal?: AbortSignal): Promis
 
 export async function embedLocalFact(fact: string, signal?: AbortSignal): Promise<EmbeddedFactChunk[]> {
   const chunks = await splitLocalFact(fact, signal);
+  const dims = getEmbeddingDimensions();
   const vectors = await embed(chunks.map(c => c.text), {
-    embeddingModel: LOCAL_FACT_MODEL, dimensions: 256, inputType: 'document', abortSignal: signal,
+    embeddingModel: LOCAL_FACT_MODEL, dimensions: dims, inputType: 'document', abortSignal: signal,
   });
   return chunks.map((c, i) => ({ ...c, embedding: vectors[i] }));
 }

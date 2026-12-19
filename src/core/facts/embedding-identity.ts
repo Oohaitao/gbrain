@@ -28,7 +28,7 @@ export const eligibleFactEmbedding = `${retainedFactEmbedding}
     AND p.slug=f.source_markdown_slug AND p.deleted_at IS NOT NULL)`;
 
 export const missingFactEmbedding = `(f.embedding IS NULL AND NOT (
-  $3='llama-server:embeddinggemma-2' AND $4::int=256 AND EXISTS
+  $3='llama-server:embeddinggemma-2' AND $4::int IN (256, 768) AND EXISTS
   (SELECT 1 FROM fact_embedding_chunks c WHERE c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=$3)))`;
 
 export const staleFactEmbedding = `(${missingFactEmbedding}

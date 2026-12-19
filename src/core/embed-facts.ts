@@ -63,7 +63,7 @@ export async function embedStaleFacts(engine: BrainEngine, opts: EmbedFactsOpts,
   const { signal: externalSignal, assertOwned, migrationDrain, ...wireOptions } = opts;
   opts = { ...validateEmbedFactsOptions(wireOptions), signal: migrationDrain?.signal ?? externalSignal,
     assertOwned: migrationDrain?.assertOwned ?? assertOwned };
-  const batchSize = opts.batchSize ?? (localFactEmbeddingEnabled() ? 4 : 100);
+  const batchSize = opts.batchSize ?? (localFactEmbeddingEnabled() ? 16 : 100);
   const budgetMs = migrationDrain ? undefined : opts.budgetMs ?? 60_000;
   const dryRun = opts.dryRun === true || opts.yes !== true;
   const verified = currentVerifiedLocalWriter();

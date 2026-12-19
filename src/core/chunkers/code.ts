@@ -1079,7 +1079,7 @@ function capOversizedChunks(
 ): CodeChunk[] {
   const cap = opts.maxChunkTokens ?? DEFAULT_MAX_CHUNK_TOKENS;
   if (process.env.GBRAIN_EXACT_CHUNK_URL) {
-    return chunks.flatMap(c => (exactLocalChunks(c.text, Math.min(cap,512)) ?? []).map(part => ({...c,text:part.text}))).map((c,index)=>({...c,index}));
+    return chunks.flatMap(c => (exactLocalChunks(c.text, cap) ?? []).map(part => ({...c,text:part.text}))).map((c,index)=>({...c,index}));
   }
   if (!chunks.some((c) => estimateEmbedTokens(c.text) > cap)) return chunks;
   const out: CodeChunk[] = [];

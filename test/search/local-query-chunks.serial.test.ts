@@ -22,6 +22,7 @@ const vector = (s: string) => {
 };
 const oldUrl = process.env.GBRAIN_EXACT_CHUNK_URL;
 const oldHome = process.env.GBRAIN_HOME;
+const oldMaxTokens = process.env.GBRAIN_MAX_CHUNK_TOKENS;
 let home: string;
 let server: ReturnType<typeof Bun.serve>;
 let engine: PGLiteEngine;
@@ -57,6 +58,7 @@ beforeAll(async () => {
     return Response.json({}, { status: 404 });
   } });
   process.env.GBRAIN_EXACT_CHUNK_URL = `http://127.0.0.1:${server.port}/chunk`;
+  process.env.GBRAIN_MAX_CHUNK_TOKENS = '512';
   resetGateway();
   configureGateway({ embedding_model: model, embedding_dimensions: dims,
     base_urls: { 'llama-server': `http://127.0.0.1:${server.port}/v1` }, env: {} });
@@ -73,6 +75,7 @@ afterAll(async () => {
     server?.stop(true); resetGateway();
     if (oldUrl === undefined) delete process.env.GBRAIN_EXACT_CHUNK_URL; else process.env.GBRAIN_EXACT_CHUNK_URL = oldUrl;
     if (oldHome === undefined) delete process.env.GBRAIN_HOME; else process.env.GBRAIN_HOME = oldHome;
+    if (oldMaxTokens === undefined) delete process.env.GBRAIN_MAX_CHUNK_TOKENS; else process.env.GBRAIN_MAX_CHUNK_TOKENS = oldMaxTokens;
     if (home) rmSync(home, { recursive: true, force: true });
   }
 });
@@ -88,6 +91,20 @@ describe('local exact query plan', () => {
     expect(prefixed?.length).toBeGreaterThan(1);
     expect(prefixed?.every(x => words(prefix + x).length + 2 <= 512)).toBe(true);
     expect(await planLocalQuery('word '.repeat(2000), '', 'openai:text-embedding-3-large')).toBeNull();
+  });
+
+  test('respects GBRAIN_MAX_CHUNK_TOKENS=2048 without splitting 1000-token queries', async () => {
+    const prev = process.env.GBRAIN_MAX_CHUNK_TOKENS;
+    process.env.GBRAIN_MAX_CHUNK_TOKENS = '2048';
+    try {
+      expect(await planLocalQuery('word '.repeat(1000), '', model)).toBeNull();
+      const split = await planLocalQuery('headmarker ' + 'w '.repeat(2046) + 'tailmarker', '', model);
+      expect(split?.length).toBe(2);
+      expect(split?.at(-1)).toContain('tailmarker');
+    } finally {
+      if (prev === undefined) delete process.env.GBRAIN_MAX_CHUNK_TOKENS;
+      else process.env.GBRAIN_MAX_CHUNK_TOKENS = prev;
+    }
   });
 
   test('equal total original-query RRF weight, independent of chunk count', () => {

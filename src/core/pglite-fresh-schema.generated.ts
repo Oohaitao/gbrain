@@ -3033,7 +3033,7 @@ CREATE TABLE public."fact_embedding_chunks" (
   token_count integer NOT NULL,
   fact_hash text NOT NULL,
   embedding_model text NOT NULL,
-  embedding halfvec(256) NOT NULL
+  embedding halfvec(__EMBEDDING_DIMS__) NOT NULL
 );
 
 ALTER TABLE public."fact_embedding_chunks" ENABLE ROW LEVEL SECURITY;
@@ -3117,7 +3117,8 @@ CREATE TABLE public."facts" (
   attributed_to text,
   trust_tier text DEFAULT 'unknown'::text NOT NULL,
   write_origin jsonb,
-  source_window jsonb
+  source_window jsonb,
+  fact_fingerprint text GENERATED ALWAYS AS (public.gbrain_fact_fingerprint(fact)) STORED
 );
 
 CREATE TABLE public."files" (

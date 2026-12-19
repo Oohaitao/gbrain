@@ -132,12 +132,20 @@ export function chunkText(text: string, opts?: ChunkOptions): TextChunk[] {
  * credential-safe): segmented pages build it per segment from stored regions
  * (page-body/segment-chunks.ts). Spans index `stripped`.
  */
+function configuredLocalMaxTokens(): number {
+  const raw = Number(process.env.GBRAIN_MAX_CHUNK_TOKENS);
+  return Number.isFinite(raw) && raw >= 64 ? Math.floor(raw) : 2048;
+}
+
 /** Local EmbeddingGemma deployment: exact tokenizer spans, preserving native sanitization. */
-export function exactLocalChunks(text: string, maxTokens = 512, spans = false): TextChunk[] | undefined {
+export function exactLocalChunks(text: string, maxTokens?: number, spans = false): TextChunk[] | undefined {
   const url = process.env.GBRAIN_EXACT_CHUNK_URL;
   if (!url) return undefined;
+  const limit = configuredLocalMaxTokens();
+  const cap = maxTokens && maxTokens > 0 ? Math.min(limit, maxTokens) : limit;
+  const overlap = Math.min(128, Math.max(50, Math.floor(cap / 16)));
   const r = spawnSync('curl', ['--noproxy', '*', '-fsS', '--max-time', '30', '-H', 'Content-Type: application/json', '--data-binary', '@-', url], {
-    input: JSON.stringify({text, max_tokens: Math.min(512,maxTokens), overlap: 50}),
+    input: JSON.stringify({text, max_tokens: cap, overlap}),
     encoding: 'utf8', maxBuffer: 128 * 1024 * 1024,
   });
   if (r.status !== 0) throw new Error('Local exact tokenizer chunking failed: ' + r.stderr);
@@ -158,7 +166,7 @@ export function exactLocalTokenCount(text: string): number | undefined {
 }
 
 export function chunkProjectedText(stripped: string, opts?: ChunkOptions): TextChunk[] {
-  const exact = exactLocalChunks(stripped, opts?.maxTokens ?? 512, opts?.spans ?? false);
+  const exact = exactLocalChunks(stripped, opts?.maxTokens, opts?.spans ?? false);
   if (exact !== undefined) return exact;
   const chunkSize = opts?.chunkSize || 300;
   const chunkOverlap = opts?.chunkOverlap || 50;

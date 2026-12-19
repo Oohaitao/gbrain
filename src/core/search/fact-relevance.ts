@@ -152,7 +152,7 @@ export interface FactCandidate {
   /** The page the fact was taken from (its observation date) and the columns copies collapse on (capture-dedup.ts). */
   source_markdown_slug?: string | null; visibility?: string; attributed_to?: import('../engine.ts').FactAttribution | null;
   /** GBRA-574 B2: the fact's slot (facts/slots.ts), when it carries one. */
-  dimension?: string | null; value_hash?: string | null;
+  dimension?: string | null; value_hash?: string | null; fact_fingerprint?: string | null;
   similarity?: number;
   /** Found by the named-entity arm. */
   entity: boolean;
@@ -206,7 +206,7 @@ export const ENDED_FACT_SQL = `(f.superseded_by IS NOT NULL OR (f.expired_at IS 
   AND (f.source_markdown_slug IS NOT NULL OR f.source NOT IN (${PAGE_EXTRACTION_SOURCE_LIST.map(s => `'${s}'`).join(', ')})
     OR EXISTS (SELECT 1 FROM pages hp WHERE hp.source_id = f.source_id AND hp.slug = ${contextHeadSql('f')}))`;
 
-const COLS = 'f.id, f.fact, f.kind, f.entity_slug, f.source_id, f.source, f.valid_from, f.valid_until, f.created_at, f.claim_metric, f.claim_period, f.source_markdown_slug, f.visibility, f.attributed_to, f.dimension, f.value_hash';
+const COLS = 'f.id, f.fact, f.kind, f.entity_slug, f.source_id, f.source, f.valid_from, f.valid_until, f.created_at, f.claim_metric, f.claim_period, f.source_markdown_slug, f.visibility, f.attributed_to, f.dimension, f.value_hash, f.fact_fingerprint';
 
 /** The facts embedding column's type and declared dimensions, or null when there is none. */
 async function factsEmbeddingColumn(engine: BrainEngine): Promise<{ type: string; dims: number } | null> {
@@ -295,17 +295,14 @@ export async function collectFactCandidates(engine: BrainEngine, question: strin
   // Score the best matching child against every query part, once per parent.
   // The same authorized fact predicate applies to all arms; no child text is
   // returned independently of its parent. A chunk hit never creates a new Fact.
-  const childCurrent = `c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=${model}`;
-  const localSimilarity = vec && local ? `CASE WHEN f.embedding_model=${model} AND f.embedded_text_hash=md5(f.fact)
-    AND ${dims}::int=256 THEN GREATEST(
-      (SELECT max(1-(f.embedding <=> q.v${vec.cast})) FROM unnest($${n+1}::text[]) AS q(v)
-        WHERE f.embedding IS NOT NULL),
-      (SELECT max(1-(c.embedding <=> q.v::halfvec)) FROM fact_embedding_chunks c
-        CROSS JOIN unnest($${n+1}::text[]) AS q(v) WHERE ${childCurrent})
-    ) END` : null;
-  const simSql = localSimilarity ? `${localSimilarity} AS similarity`
-    : vec ? `CASE WHEN ${comparable(model, dims)} THEN 1 - (f.embedding <=> $${n + 1}${vec.cast}) END AS similarity` : 'NULL::float8 AS similarity';
+  // For local chunked embeddings, nearest() uses a single-pass CTE aggregation
+  // instead of correlated SubPlans, and keyword()/entityFacts() batch-fill any
+  // missing similarities after arm fusion.
+  const simSql = vec && !local
+    ? `CASE WHEN ${comparable(model, dims)} THEN 1 - (f.embedding <=> $${n + 1}${vec.cast}) END AS similarity`
+    : 'NULL::float8 AS similarity';
   const allSim = vec && opts.cosineForAll;
+  const inlineSim = allSim && !local;
   const found = new Map<number, FactCandidate>();
   const add = (rows: Array<FactCandidate & { similarity?: number | null }>, entity = false) => {
     for (const r of rows) {
@@ -318,22 +315,52 @@ export async function collectFactCandidates(engine: BrainEngine, question: strin
   type Row = FactCandidate & { similarity?: number | null };
   const keyword = async (): Promise<Row[]> => {
     if (!searched.length) return [];
-    const p = armParams(allSim ? simParams : []);
+    const p = armParams(inlineSim ? simParams : []);
     const doc = factsFtsDocument('f');
     const tsq = `NULLIF(replace(plainto_tsquery('${getFtsLanguage()}'::regconfig, $${p.length + 1})::text, ' & ', ' | '), '')::tsquery`;
     // A fact holding every searched word is pooled ahead of any partial match, however many partial matches rank higher.
     return customPlan<Row>(engine,
-      `SELECT ${COLS}, ${allSim ? simSql : 'NULL::float8 AS similarity'} FROM facts f WHERE ${where} AND ${doc} @@ ${tsq}
+      `SELECT ${COLS}, ${inlineSim ? simSql : 'NULL::float8 AS similarity'} FROM facts f WHERE ${where} AND ${doc} @@ ${tsq}
        ORDER BY (${doc} @@ plainto_tsquery('${getFtsLanguage()}'::regconfig, $${p.length + 1})) DESC, ts_rank_cd(${doc}, ${tsq}) DESC, COALESCE(f.valid_from, f.created_at) DESC, f.id DESC LIMIT $${p.length + 2}`,
       [...p, searched.join(' '), opts.depth.keyword]);
   };
   const nearest = async (): Promise<Row[]> => {
     if (!vec) return [];
+    if (local) {
+      const lp = armParams([vec.lit, getEmbeddingModel(), opts.depth.cosine]);
+      const qvParam = `$${n + 1}`, modelParam = `$${n + 2}`, limParam = `$${n + 3}`;
+      return engine.executeRaw<Row>(
+        `WITH qv(v, vh) AS MATERIALIZED (
+           SELECT q${vec.cast}, q::halfvec FROM unnest(${qvParam}::text[]) AS q
+         ),
+         chunk_best AS (
+           SELECT c.fact_id, c.fact_hash, max(1 - (c.embedding <=> qv.vh)) AS sim
+           FROM fact_embedding_chunks c
+           CROSS JOIN qv
+           WHERE c.embedding_model = ${modelParam}
+           GROUP BY c.fact_id, c.fact_hash
+         ),
+         scored AS (
+           SELECT ${COLS},
+             GREATEST(
+               CASE WHEN f.embedding IS NOT NULL THEN (SELECT max(1 - (f.embedding <=> qv.v)) FROM qv) END,
+               cb.sim
+             ) AS similarity
+           FROM facts f
+           LEFT JOIN chunk_best cb ON cb.fact_id = f.id AND cb.fact_hash = f.embedded_text_hash
+           WHERE ${where}
+             AND f.embedding_model = ${modelParam}
+             AND f.embedded_text_hash = md5(f.fact)
+             AND (f.embedding IS NOT NULL OR cb.sim IS NOT NULL)
+         )
+         SELECT * FROM scored
+         WHERE similarity IS NOT NULL
+         ORDER BY similarity DESC, id DESC
+         LIMIT ${limParam}`,
+        lp,
+      );
+    }
     const p = armParams(simParams);
-    if (local) return engine.executeRaw<Row>(
-      `SELECT * FROM (SELECT ${COLS}, ${simSql} FROM facts f WHERE ${where}
-        AND f.embedding_model=${model} AND f.embedded_text_hash=md5(f.fact)) ranked
-        WHERE similarity IS NOT NULL ORDER BY similarity DESC, id DESC LIMIT $${p.length+1}`, [...p, opts.depth.cosine]);
     const sql = `SELECT ${COLS}, ${simSql} FROM facts f WHERE ${where} AND f.embedding IS NOT NULL AND f.embedding_model = $${n + 2}${column!.dims > 0 ? '' : ` AND vector_dims(f.embedding) = $${n + 3}`}
        ORDER BY f.embedding <=> $${n + 1}${vec.cast} LIMIT $${p.length + 1}`;
     const bound = [...p, opts.depth.cosine];
@@ -349,10 +376,10 @@ export async function collectFactCandidates(engine: BrainEngine, question: strin
     const sourceIds = scope.sourceIds?.length ? scope.sourceIds : [scope.sourceId ?? 'default'];
     const named = await namedEntity(engine, question, { sourceIds, excludePrivate: scope.excludePrivate });
     if (!named) return [];
-    const p = armParams(allSim ? simParams : []);
+    const p = armParams(inlineSim ? simParams : []);
     // GST-3170: a future-dated fact ranks as of when it was written, and #10288 an undated one as of when it was saved;
     // each branch keeps an index-ordered scan.
-    const arm = (order: string, from: string) => `(SELECT ${COLS}, ${allSim ? simSql : 'NULL::float8 AS similarity'} FROM facts f WHERE ${where}
+    const arm = (order: string, from: string) => `(SELECT ${COLS}, ${inlineSim ? simSql : 'NULL::float8 AS similarity'} FROM facts f WHERE ${where}
        AND f.source_id = $${p.length + 1} AND f.entity_slug = $${p.length + 2} AND ${from} ORDER BY ${order} DESC, f.id DESC LIMIT $${p.length + 3})`;
     const active = await engine.executeRaw<Row>(
       `SELECT * FROM (${arm('f.valid_from', 'f.valid_from <= now()')} UNION ALL ${arm('f.created_at', '(f.valid_from > now() OR f.valid_from IS NULL)')}) f
@@ -360,9 +387,9 @@ export async function collectFactCandidates(engine: BrainEngine, question: strin
       [...p, named.source_id, named.slug, opts.depth.entity]);
     if (!opts.history) return active;
     const ended = poolPredicate(scope, { ...opts.filters, includeExpired: true });
-    const e = [...ended.params, ...(allSim ? simParams : [])];
+    const e = [...ended.params, ...(inlineSim ? simParams : [])];
     return [...active, ...await engine.executeRaw<Row>(
-      `SELECT ${COLS}, ${allSim ? simSql : 'NULL::float8 AS similarity'} FROM facts f WHERE ${ended.where} AND ${ENDED_FACT_SQL} AND f.source_id = $${e.length + 1} AND f.entity_slug = $${e.length + 2}
+      `SELECT ${COLS}, ${inlineSim ? simSql : 'NULL::float8 AS similarity'} FROM facts f WHERE ${ended.where} AND ${ENDED_FACT_SQL} AND f.source_id = $${e.length + 1} AND f.entity_slug = $${e.length + 2}
        ORDER BY (CASE WHEN f.valid_from IS NULL OR f.valid_from > now() THEN f.created_at ELSE f.valid_from END) DESC, f.id DESC LIMIT $${e.length + 3}`,
       [...e, named.source_id, named.slug, opts.depth.entity])];
   };
@@ -371,6 +398,40 @@ export async function collectFactCandidates(engine: BrainEngine, question: strin
   add(byKeyword);
   add(byCosine);
   add(byEntity, true);
+  if (local && allSim && vec) {
+    const missingIds = [...found.values()].filter(c => c.similarity === undefined).map(c => c.id);
+    if (missingIds.length) {
+      const scored = await engine.executeRaw<{ id: number; similarity: number | null }>(
+        `WITH qv(v, vh) AS MATERIALIZED (
+           SELECT q${vec.cast}, q::halfvec FROM unnest($2::text[]) AS q
+         ),
+         chunk_best AS (
+           SELECT c.fact_id, c.fact_hash, max(1 - (c.embedding <=> qv.vh)) AS sim
+           FROM fact_embedding_chunks c
+           CROSS JOIN qv
+           WHERE c.fact_id = ANY($1::bigint[]) AND c.embedding_model = $3
+           GROUP BY c.fact_id, c.fact_hash
+         )
+         SELECT f.id,
+           GREATEST(
+             CASE WHEN f.embedding IS NOT NULL THEN (SELECT max(1 - (f.embedding <=> qv.v)) FROM qv) END,
+             cb.sim
+           ) AS similarity
+         FROM facts f
+         LEFT JOIN chunk_best cb ON cb.fact_id = f.id AND cb.fact_hash = f.embedded_text_hash
+         WHERE f.id = ANY($1::bigint[])
+           AND f.embedding_model = $3
+           AND f.embedded_text_hash = md5(f.fact)`,
+        [missingIds, vec.lit, getEmbeddingModel()],
+      );
+      for (const r of scored) {
+        if (r.similarity !== null && r.similarity !== undefined) {
+          const item = found.get(Number(r.id));
+          if (item) item.similarity = Number(r.similarity);
+        }
+      }
+    }
+  }
   const candidates = [...found.values()];
   const terms = heldTerms(searched, candidates);
   const stems = await wordStems(engine, [...new Set([...terms, ...candidates.flatMap(c => [...wordsOf(c)])])].filter(w => !neutralWord(w)));
@@ -402,7 +463,7 @@ export async function countUncomparableFacts(engine: BrainEngine, scope: FactPoo
   const local = localFactEmbeddingEnabled(getEmbeddingModel(), dims);
   const uncomparable = local ? `SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[]) ${active} AND NOT (
     f.embedding_model IS NOT DISTINCT FROM ${model} AND f.embedded_text_hash IS NOT DISTINCT FROM md5(f.fact) AND
-    (f.embedding IS NOT NULL OR EXISTS (SELECT 1 FROM fact_embedding_chunks c WHERE c.fact_id=f.id AND c.fact_hash=md5(f.fact) AND c.embedding_model=${model})))` : declared
+    (f.embedding IS NOT NULL OR EXISTS (SELECT 1 FROM fact_embedding_chunks c WHERE c.fact_id=f.id AND c.fact_hash=f.embedded_text_hash AND c.embedding_model=${model})))` : declared
     ? `SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[])${active} AND (f.embedding IS NULL OR f.embedded_text_hash IS DISTINCT FROM md5(f.fact))
        UNION SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[])${active} AND (f.embedding_model IS NULL OR f.embedding_model < ${model} OR f.embedding_model > ${model})`
     : `SELECT f.id FROM facts f WHERE f.source_id = ANY($1::text[])${active} AND NOT (${comparable(model, `$${params.length + 2}`)})`;
