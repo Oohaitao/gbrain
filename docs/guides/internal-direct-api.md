@@ -54,7 +54,19 @@ Every memory, page, belief, and withdrawal call must include an explicit `scope`
 | `POST /internal/v1/pages/history` | Scoped `versions` (with optional `known_as_of` / `diff`) and `links` (with temporal edges) |
 | `POST /internal/v1/beliefs/history` | Belief ledger event history (`events`) and recorded-time reconstruction (`page_at_time`) |
 | `POST /internal/v1/feedback` | Retrieval quality feedback (`rate_answer`) |
-| `POST /internal/v1/ops/call` | Allowlisted read-only internal ops (`sources_list`, `entity`, `context_pack`, `delta`, `list_skills`, `get_skill`, `get_stats`, `whoami`) |
+| `POST /internal/v1/ops/call` | Allowlisted read-only internal ops (`sources_list`, `entity`, `context_pack`, `delta`, `list_skills`, `get_skill`, `get_stats`, `whoami`) with 5D pre-check + post-filter |
+| `POST /internal/v1/memories/index` | Phase 2 L0 compact progressive disclosure index (budget-packed, prioritizes counterexamples & authority whitelist, optional same-window active `skills[]`, Chinese temporal parsing) |
+| `POST /internal/v1/memories/expand` | Phase 2 L1 (timeline neighbors, causal chain, temporal edges, counterexamples) & L2 (full original text, provenance, versions, skill files) expansion with strict 5D verification |
+| `POST /internal/v1/mental-models/get` | Phase 2 subject+topic mental model lookup (with optional version history) |
+| `POST /internal/v1/mental-models/list` | Phase 2 scoped mental model listing (`stale_only`, `q`, pagination) |
+| `POST /internal/v1/mental-models/refresh` | Phase 2 mental model refresh preserving `prior_view`, `causal_links`, `supporting_refs`, `counterexample_refs`, `validity_boundary`, `invalidation_conditions`, and immutable version history |
+| `POST /internal/v1/consolidation/run` | Phase 2 five-scale (`day`/`week`/`month`/`quarter`/`year`) incremental consolidation with timezone watermarks (`Asia/Shanghai`), zero-LLM empty windows, surgical per-segment keys, and authority preservation |
+| `POST /internal/v1/consolidation/status` | Phase 2 consolidation watermarks, segments, and authority whitelist counts |
+
+## Phase 2 Sidecar Schema (Additive & Idempotent)
+
+Created via `CREATE TABLE IF NOT EXISTS` (zero alteration to managed-writer-guarded tables):
+- `internal_memory_meta`, `internal_temporal_edges`, `internal_mental_models`, `internal_mental_model_versions`, `internal_consolidation_watermarks`, `internal_consolidation_segments`.
 
 ## Enabling & Rollback
 
@@ -71,9 +83,11 @@ gbrain serve --http --port 30082 --bind 0.0.0.0 --internal-port 30083 --internal
 
 ### Option B: Optional Local Unix Domain Socket
 ```bash
-# Container env (mounted volume /app/gbrain/gbrain_data shared with host):
-GBRAIN_INTERNAL_SOCKET=/app/gbrain/gbrain_data/internal.sock
+# Container env (host /app/gbrain/gbrain_data mounted at container /data):
+GBRAIN_INTERNAL_SOCKET=/data/internal.sock
 GBRAIN_INTERNAL_SOCKET_MODE=0660
+# Host client env (OpenMausBot Node & Alpha-X Python):
+# GBRAIN_INTERNAL_SOCKET=/app/gbrain/gbrain_data/internal.sock
 ```
 
 ### Build & Rollback

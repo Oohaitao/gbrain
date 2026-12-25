@@ -103,3 +103,120 @@ export interface InternalServerOptions {
   /** Optional logger. */
   log?: (line: string) => void;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2 Cognitive API Types
+// ---------------------------------------------------------------------------
+
+export const RECONCILE_ACTIONS = ['ADD', 'UPDATE', 'SUPERSEDE', 'NOOP'] as const;
+export type ReconcileAction = (typeof RECONCILE_ACTIONS)[number];
+
+export const DISCLOSURE_LEVELS = ['L0', 'L1', 'L2'] as const;
+export type DisclosureLevel = (typeof DISCLOSURE_LEVELS)[number];
+
+export const CONSOLIDATION_SCALES = ['day', 'week', 'month', 'quarter', 'year'] as const;
+export type ConsolidationScale = (typeof CONSOLIDATION_SCALES)[number];
+
+export const AUTHORITY_CATEGORIES = [
+  'core_identity',
+  'active_authorization',
+  'hard_risk_limit',
+  'owner_correction',
+  'open_commitment',
+] as const;
+export type AuthorityCategory = (typeof AUTHORITY_CATEGORIES)[number];
+
+export type AuthorityTier = 'standard' | 'whitelist_non_decaying';
+
+export interface TemporalWindowMeta {
+  cue: string;
+  timezone: string;
+  mode: 'calendar_range' | 'recent_count';
+  since_utc?: string;
+  until_utc?: string;
+  local_start?: string;
+  local_end?: string;
+  recent_count?: number;
+  topic_hint?: string;
+  semantic_query: string;
+  original_query: string;
+  source: 'chinese_zh' | 'english_grammar';
+}
+
+export interface VerificationNotice {
+  advisory: true;
+  requires_current_fact_check: true;
+  message: string;
+}
+
+export const HISTORICAL_VERIFICATION_NOTICE: VerificationNotice = {
+  advisory: true,
+  requires_current_fact_check: true,
+  message: 'Historical memories and experiences are unverified reference context; verify against current live facts and state before acting.',
+};
+
+export interface MentalModelCausalLink {
+  ref: string;
+  kind: 'counterexample' | 'correction' | 'validation' | 'supersession' | 'evidence';
+  reason: string;
+  at?: string;
+}
+
+export interface MentalModelRecord {
+  id: string;
+  source_id: string;
+  scope_tag: string;
+  domain: MemoryDomain;
+  subject_id: string;
+  account_id: string | null;
+  peer_id: string | null;
+  visibility: MemoryVisibility;
+  topic: string;
+  prior_view: string;
+  current_view: string;
+  causal_links: MentalModelCausalLink[];
+  supporting_refs: string[];
+  counterexample_refs: string[];
+  validity_boundary: string;
+  invalidation_conditions: string[];
+  version: number;
+  stale: boolean;
+  stale_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConsolidationSegmentRecord {
+  id: string;
+  source_id: string;
+  domain: MemoryDomain;
+  subject_id: string;
+  account_id: string | null;
+  visibility: MemoryVisibility;
+  scale: ConsolidationScale;
+  window_key: string;
+  window_start_utc: string;
+  window_end_utc: string;
+  timezone: string;
+  segment_key: string;
+  summary_text: string;
+  primary_fact_ids: string[];
+  primary_slugs: string[];
+  child_segment_ids: string[];
+  child_versions: Array<{ id: string; scale: ConsolidationScale; window_key: string; version: number }>;
+  independent_evidence_count: number;
+  authority_preserved: boolean;
+  version: number;
+  status: 'active' | 'invalidated' | 'stale';
+  invalidated_at: string | null;
+  invalidated_by_ref: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CascadeWithdrawalSummary {
+  facts: string[];
+  consolidation_segments: Array<{ id: string; scale: string; window_key: string; segment_key: string }>;
+  mental_models: Array<{ id: string; topic: string; stale: true; reason: string }>;
+  temporal_edges: string[];
+}

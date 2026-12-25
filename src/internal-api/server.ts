@@ -31,6 +31,10 @@ import {
   type InternalTransportKind,
 } from './types.ts';
 import { resolveSecretMode } from './scope.ts';
+import { ensureInternalCognitiveSchema } from './schema.ts';
+import { handleMemoryExpand, handleMemoryIndex } from './disclosure.ts';
+import { handleMentalModelGet, handleMentalModelList, handleMentalModelRefresh } from './mental-models.ts';
+import { handleConsolidationRun, handleConsolidationStatus } from './consolidation.ts';
 import {
   handleBeliefsHistory,
   handleFeedback,
@@ -407,6 +411,27 @@ export function createInternalApiRequestHandler(
           case '/internal/v1/memories/search':
             out = await handleMemorySearch(deps, body);
             break;
+          case '/internal/v1/memories/index':
+            out = await handleMemoryIndex(deps, body);
+            break;
+          case '/internal/v1/memories/expand':
+            out = await handleMemoryExpand(deps, body);
+            break;
+          case '/internal/v1/mental-models/get':
+            out = await handleMentalModelGet(deps, body);
+            break;
+          case '/internal/v1/mental-models/list':
+            out = await handleMentalModelList(deps, body);
+            break;
+          case '/internal/v1/mental-models/refresh':
+            out = await handleMentalModelRefresh(deps, body);
+            break;
+          case '/internal/v1/consolidation/run':
+            out = await handleConsolidationRun(deps, body);
+            break;
+          case '/internal/v1/consolidation/status':
+            out = await handleConsolidationStatus(deps, body);
+            break;
           case '/internal/v1/pages/list':
             out = await handlePagesList(deps, body);
             break;
@@ -498,6 +523,7 @@ export async function startInternalApiServer(
   options: InternalServerOptions,
 ): Promise<InternalApiServerHandle> {
   const log = options.log ?? ((line: string) => console.error(line));
+  await ensureInternalCognitiveSchema(engine);
   const config = ((await loadServeConfigs(engine)).operationConfig || { engine: engine.kind }) as GBrainConfig;
   const secretMode = options.secretMode ?? resolveSecretMode();
 

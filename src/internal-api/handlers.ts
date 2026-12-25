@@ -19,12 +19,31 @@ import { isAvailable, getEmbeddingModel, getEmbeddingDimensions } from '../core/
 import { embedQuery } from '../core/embedding.ts';
 import { VERSION } from '../version.ts';
 import {
+  HISTORICAL_VERIFICATION_NOTICE,
   INTERNAL_API_VERSION,
   type InternalSecretMode,
   type InternalTransportKind,
   type InternalWriteStatus,
   type NormalizedScope,
 } from './types.ts';
+import { ensureInternalCognitiveSchema } from './schema.ts';
+import {
+  asStringArray,
+  assertThreeElementAdmission,
+  classifyAuthorityTier,
+  reconcileFactCandidate,
+  recordTemporalEdges,
+  upsertInternalMemoryMeta,
+} from './reconcile.ts';
+import {
+  cascadeWithdrawDerived,
+  loadScopedFactsBiTemporal,
+  loadScopedTemporalEdges,
+  parseOptionalIso,
+} from './bitemporal.ts';
+import { parseTemporalIntent } from './temporal-zh.ts';
+import { handleMemoryExpand, handleMemoryIndex } from './disclosure.ts';
+import { markAffectedMentalModelsStale } from './mental-models.ts';
 import {
   agentPrivateRefMatchesSubject,
   assertWriteBoundary,
@@ -65,6 +84,16 @@ const CAPABILITIES = [
   'memories.withdraw',
   'memories.recall',
   'memories.search',
+  'memories.reconcile',
+  'memories.bitemporal',
+  'memories.cascade_withdraw',
+  'memories.disclosure',
+  'memories.index',
+  'memories.expand',
+  'skills.same_window',
+  'mental_models',
+  'temporal.zh',
+  'consolidation.five_scale',
   'pages.list',
   'pages.get',
   'pages.get.valid_time',
@@ -164,6 +193,8 @@ interface DbPageMeta {
   slug: string;
   frontmatter: Record<string, unknown> | null;
   pageReaders: string[] | null;
+  createdAt: Date | null;
+  ingestedAt: Date | null;
 }
 
 interface DbFactMeta {
@@ -198,17 +229,21 @@ async function loadPageVisibilityMap(
   const unique = [...new Set([...slugs].filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(s => s.trim()))];
   const map = new Map<string, DbPageMeta>();
   if (unique.length === 0) return map;
-  const rows = await engine.executeRaw<{ slug: string; frontmatter: unknown; page_readers: unknown }>(
-    `SELECT slug, frontmatter, page_readers
+  const rows = await engine.executeRaw<{ slug: string; frontmatter: unknown; page_readers: unknown; created_at: unknown; ingested_at: unknown }>(
+    `SELECT slug, frontmatter, page_readers, created_at, ingested_at
        FROM pages
       WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL`,
     [sourceId, unique],
   );
   for (const row of rows) {
+    const cMs = row.created_at ? Date.parse(String(row.created_at)) : NaN;
+    const iMs = row.ingested_at ? Date.parse(String(row.ingested_at)) : NaN;
     map.set(row.slug, {
       slug: row.slug,
       frontmatter: parseJsonObject(row.frontmatter),
       pageReaders: Array.isArray(row.page_readers) ? row.page_readers.filter((v): v is string => typeof v === 'string') : null,
+      createdAt: Number.isFinite(cMs) ? new Date(cMs) : null,
+      ingestedAt: Number.isFinite(iMs) ? new Date(iMs) : null,
     });
   }
   return map;
@@ -405,6 +440,7 @@ export async function handleMemoryWrite(
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
+  await ensureInternalCognitiveSchema(deps.engine);
   const writeKind = body.kind === 'document' ? 'document' : 'fact';
   const requestId = nonEmptyString(body.request_id) ?? randomUUID();
   const untrustedExternal = body.untrusted_external === true || body.content_origin === 'tool_output';
@@ -486,7 +522,74 @@ export async function handleMemoryWrite(
     throw opError('provenance_required', 'Fact write requires non-empty provenance.', 'Pass provenance naming where this memory came from.');
   }
   assertWriteBoundary(scope, { entity: entity ?? null, visibility });
+  assertThreeElementAdmission(body);
+
   const screened = screenInternalWriteSecrets('memories.write:fact', { fact: factText, provenance }, deps.secretMode);
+  const ingestedAt = parseOptionalIso(body.ingested_at, 'ingested_at') ?? new Date();
+  const validFromDate = parseOptionalIso(body.valid_from, 'valid_from');
+  const authority = classifyAuthorityTier(body);
+  const isCounterexample = body.is_counterexample === true;
+  const evidenceStrength = nonEmptyString(body.evidence_strength) ?? (authority.tier === 'whitelist_non_decaying' ? 'authoritative' : 'standard');
+  const triggerCue = nonEmptyString(body.trigger_cue) ?? null;
+  const lessonSummary = nonEmptyString(body.lesson_summary) ?? null;
+  const parentFactIds = asStringArray(body.parent_fact_ids);
+  const parentSlugs = asStringArray(body.parent_slugs);
+  const explicitReplaces = body.replaces !== undefined && body.replaces !== null ? String(body.replaces) : null;
+  const reconcileEnabled = body.reconcile !== false;
+
+  const recDecision = await reconcileFactCandidate(deps.engine, scope, {
+    requestId,
+    factText: screened.fields.fact,
+    entity: entity ?? null,
+    explicitReplaces,
+    claimMetric: nonEmptyString(body.claim_metric) ?? null,
+    claimValue: typeof body.claim_value === 'number' ? body.claim_value : null,
+    claimUnit: nonEmptyString(body.claim_unit) ?? null,
+    claimPeriod: nonEmptyString(body.claim_period) ?? null,
+    reconcileEnabled,
+  });
+
+  if (!recDecision.alreadyCommitted && recDecision.action === 'NOOP' && recDecision.matchedFactId) {
+    const edges = await recordTemporalEdges(deps.engine, scope, body.temporal_edges, {
+      factId: recDecision.matchedFactId,
+      defaultProvenance: screened.fields.provenance,
+      defaultValidFrom: validFromDate,
+      ingestedAt,
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        api_version: INTERNAL_API_VERSION,
+        kind: 'fact',
+        write_status: 'committed',
+        state: 'committed',
+        status: 'duplicate',
+        id: recDecision.matchedFactId,
+        fact_id: recDecision.matchedFactId,
+        entity_slug: recDecision.entitySlug ?? entity ?? null,
+        source_id: scope.sourceId,
+        visibility,
+        request_id: requestId,
+        scope_domain: scope.domain,
+        reconcile_action: 'NOOP',
+        reconcile_mode: recDecision.mode,
+        superseded_ids: [],
+        degraded_reconcile: recDecision.degraded,
+        authority_tier: authority.tier,
+        ...(authority.category ? { authority_category: authority.category } : {}),
+        ...(edges.length ? { temporal_edges: edges } : {}),
+        untrusted_external: untrustedExternal,
+        ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
+      },
+    };
+  }
+
+  const effectiveEntity = (recDecision.action === 'SUPERSEDE' || recDecision.action === 'UPDATE') && recDecision.entitySlug
+    ? recDecision.entitySlug
+    : entity;
+  const effectiveReplaces = explicitReplaces ?? recDecision.targetId ?? null;
+
   const ctx = buildInternalContext(deps, scope, { sessionId: nonEmptyString(body.session_id) ?? scope.scopeTag });
   const rememberOp = requireOp('remember');
 
@@ -499,16 +602,95 @@ export async function handleMemoryWrite(
     kind: nonEmptyString(body.fact_kind) ?? nonEmptyString(body.memory_kind) ?? 'belief',
     infer_entity: body.infer_entity === true,
     content_origin: contentOrigin,
-    ...(entity ? { entity } : {}),
+    ...(effectiveEntity ? { entity: effectiveEntity } : {}),
     ...(typeof body.valid_from === 'string' ? { valid_from: body.valid_from } : {}),
     ...(typeof body.ttl === 'string' ? { ttl: body.ttl } : {}),
-    ...(body.replaces !== undefined && body.replaces !== null ? { replaces: String(body.replaces) } : {}),
+    ...(effectiveReplaces ? { replaces: effectiveReplaces } : {}),
+    ...(nonEmptyString(body.claim_metric) ? { claim_metric: nonEmptyString(body.claim_metric) } : {}),
+    ...(typeof body.claim_value === 'number' ? { claim_value: body.claim_value } : {}),
+    ...(nonEmptyString(body.claim_unit) ? { claim_unit: nonEmptyString(body.claim_unit) } : {}),
+    ...(nonEmptyString(body.claim_period) ? { claim_period: nonEmptyString(body.claim_period) } : {}),
   };
 
   try {
     const result = asObj(await withEngineScope(deps.engine, () => rememberOp.handler(ctx, rememberParams)));
     const state = typeof result.state === 'string' ? result.state : 'committed';
     const idStr = result.id !== undefined && result.id !== null ? String(result.id) : undefined;
+    const supersededIds = [...new Set([
+      ...recDecision.supersededIds,
+      ...(result.superseded_fact_id != null ? [String(result.superseded_fact_id)] : []),
+    ])];
+
+    if (idStr && state === 'committed') {
+      const metaJson: Record<string, unknown> = {
+        ...(body.meta && typeof body.meta === 'object' ? body.meta as Record<string, unknown> : {}),
+        ...(nonEmptyString(body.topic) ? { topic: nonEmptyString(body.topic) } : {}),
+        ...(nonEmptyString(body.memory_category ?? body.category) ? { memory_category: nonEmptyString(body.memory_category ?? body.category) } : {}),
+        ...(Array.isArray(body.evidence_refs) ? { evidence_refs: asStringArray(body.evidence_refs) } : {}),
+      };
+      await upsertInternalMemoryMeta(deps.engine, scope, {
+        factId: idStr,
+        entitySlug: (typeof result.entity_slug === 'string' ? result.entity_slug : effectiveEntity) ?? null,
+        triggerCue,
+        lessonSummary,
+        evidenceStrength,
+        isCounterexample,
+        authorityTier: authority.tier,
+        authorityCategory: authority.category,
+        parentFactIds,
+        parentSlugs,
+        reconcileAction: recDecision.alreadyCommitted ? 'NOOP' : recDecision.action,
+        supersededIds,
+        validFrom: validFromDate,
+        ingestedAt,
+        metaJson,
+      });
+
+      const edges = await recordTemporalEdges(deps.engine, scope, body.temporal_edges, {
+        factId: idStr,
+        defaultProvenance: screened.fields.provenance,
+        defaultValidFrom: validFromDate,
+        ingestedAt,
+      });
+
+      if (!recDecision.alreadyCommitted && (recDecision.action === 'SUPERSEDE' || isCounterexample || authority.category === 'owner_correction')) {
+        await markAffectedMentalModelsStale(deps.engine, scope, {
+          topicHint: nonEmptyString(body.topic) ?? triggerCue,
+          entitySlug: effectiveEntity ?? null,
+          reason: `${recDecision.action === 'SUPERSEDE' ? 'superseded' : isCounterexample ? 'counterexample' : 'owner_correction'}:fact:${idStr}`,
+          refs: supersededIds,
+        }).catch(() => {});
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          api_version: INTERNAL_API_VERSION,
+          kind: 'fact',
+          write_status: classifyWriteStatus(state),
+          ...result,
+          id: idStr,
+          fact_id: idStr,
+          source_id: result.source_id ?? scope.sourceId,
+          visibility,
+          request_id: result.request_id ?? requestId,
+          scope_domain: scope.domain,
+          reconcile_action: recDecision.alreadyCommitted ? 'NOOP' : recDecision.action,
+          reconcile_mode: recDecision.mode,
+          superseded_ids: supersededIds,
+          degraded_reconcile: recDecision.degraded,
+          authority_tier: authority.tier,
+          ...(authority.category ? { authority_category: authority.category } : {}),
+          ...(validFromDate ? { valid_from: validFromDate.toISOString() } : {}),
+          ingested_at: ingestedAt.toISOString(),
+          ...(edges.length ? { temporal_edges: edges } : {}),
+          untrusted_external: untrustedExternal,
+          ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
+        },
+      };
+    }
+
     return {
       status: state === 'committed' ? 200 : 202,
       body: {
@@ -522,6 +704,11 @@ export async function handleMemoryWrite(
         visibility,
         request_id: result.request_id ?? requestId,
         scope_domain: scope.domain,
+        reconcile_action: recDecision.action,
+        reconcile_mode: recDecision.mode,
+        superseded_ids: supersededIds,
+        degraded_reconcile: recDecision.degraded,
+        authority_tier: authority.tier,
         untrusted_external: untrustedExternal,
         ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
       },
@@ -666,15 +853,41 @@ export async function handleMemoryWithdraw(
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
+  await ensureInternalCognitiveSchema(deps.engine);
+  const requestId = nonEmptyString(body.request_id) ?? randomUUID();
+  const reason = nonEmptyString(body.reason) ?? 'withdrawn';
+  const rawSlug = nonEmptyString(body.slug);
   const rawId = body.fact_id !== undefined && body.fact_id !== null
     ? String(body.fact_id).trim()
     : (body.id !== undefined && body.id !== null ? String(body.id).trim() : '');
+
+  // Document/page cascade withdrawal path when `slug` is passed without `fact_id`.
+  if (!rawId && rawSlug) {
+    await assertDbPageReadable(deps, scope, rawSlug);
+    const affected = await cascadeWithdrawDerived(deps.engine, scope, { slug: rawSlug, requestId, reason });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        api_version: INTERNAL_API_VERSION,
+        slug: rawSlug,
+        source_id: scope.sourceId,
+        domain: scope.domain,
+        state: 'committed',
+        expired: true,
+        already_absent: false,
+        request_id: requestId,
+        reason,
+        affected_derived: affected,
+        confirmation: 'INTERNAL_FORGET_COMMITTED',
+      },
+    };
+  }
+
   const numericId = Number(rawId);
   if (!rawId || !Number.isSafeInteger(numericId) || numericId <= 0) {
-    throw opError('invalid_params', `Invalid fact_id "${rawId}".`, 'Pass the positive integer fact_id to withdraw.');
+    throw opError('invalid_params', `Invalid fact_id "${rawId}".`, 'Pass the positive integer fact_id (or slug) to withdraw.');
   }
-  const requestId = nonEmptyString(body.request_id) ?? randomUUID();
-  const reason = nonEmptyString(body.reason) ?? 'withdrawn';
 
   const rows = await deps.engine.executeRaw<FactOwnershipRow>(
     `SELECT id, source_id, entity_slug, source_markdown_slug, visibility, source, source_session, expired_at
@@ -702,6 +915,21 @@ export async function handleMemoryWithdraw(
     semantic_review: body.semantic_review === true,
   })));
 
+  // Phase 2 surgical cascade withdrawal across derived facts, edges, consolidation segments, and mental models.
+  const affectedDerived = await cascadeWithdrawDerived(
+    deps.engine,
+    scope,
+    { factId: rawId, requestId, reason },
+    async (derivedFactId) => {
+      await withEngineScope(deps.engine, () => forgetOp.handler(ctx, {
+        fact_id: derivedFactId,
+        request_id: randomUUID(),
+        reason: `cascade:${reason}`,
+        semantic_review: false,
+      }));
+    },
+  );
+
   const expired = result.expired === true || target.expired_at !== null;
   const state = typeof result.state === 'string' ? result.state : 'committed';
   return {
@@ -720,6 +948,7 @@ export async function handleMemoryWithdraw(
       already_absent: false,
       request_id: result.request_id ?? requestId,
       reason,
+      affected_derived: affectedDerived,
       confirmation: 'INTERNAL_FORGET_COMMITTED',
     },
   };
@@ -733,12 +962,39 @@ export async function handleMemoryRecall(
   deps: InternalHandlerDeps,
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
+  // Progressive disclosure delegation when caller uses disclosure_level on /memories/recall.
+  if (body.disclosure_level === 'L0') {
+    return handleMemoryIndex(deps, body);
+  }
+  if ((body.disclosure_level === 'L1' || body.disclosure_level === 'L2') && Array.isArray(body.ids)) {
+    return handleMemoryExpand(deps, { ...body, level: body.disclosure_level });
+  }
+
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
+  await ensureInternalCognitiveSchema(deps.engine);
   const entityParam = nonEmptyString(body.entity) ?? scope.entity;
-  const queryText = nonEmptyString(body.query);
-  const questionText = nonEmptyString(body.question);
-  const since = nonEmptyString(body.since);
-  const until = nonEmptyString(body.until);
+  const rawQueryText = nonEmptyString(body.query);
+  const rawQuestionText = nonEmptyString(body.question);
+  const asOf = parseOptionalIso(body.as_of, 'as_of');
+  const knownAsOf = parseOptionalIso(body.known_as_of, 'known_as_of');
+  const includeInvalidated = body.include_invalidated === true;
+  const biTemporalMode = Boolean(asOf || knownAsOf || includeInvalidated);
+
+  // Parse Chinese/English natural temporal intent (e.g. "昨天", "上周", "最近7天", "最近3次复盘").
+  const temporalWindow = parseTemporalIntent(rawQueryText ?? rawQuestionText, {
+    timezone: body.timezone,
+    referenceTime: body.reference_time as Date | string | undefined,
+  });
+  const semanticQueryText = temporalWindow && rawQueryText
+    ? (temporalWindow.semantic_query || undefined)
+    : rawQueryText;
+  const semanticQuestionText = temporalWindow && rawQuestionText
+    ? (temporalWindow.semantic_query || undefined)
+    : rawQuestionText;
+  const since = nonEmptyString(body.since) ?? temporalWindow?.since_utc;
+  const until = nonEmptyString(body.until) ?? temporalWindow?.until_utc;
+  const windowSinceUtc = parseOptionalIso(since, 'since');
+  const windowUntilUtc = parseOptionalIso(until, 'until');
 
   // Enforce entity boundary up front so a caller cannot even target a foreign entity.
   if (entityParam) {
@@ -752,6 +1008,89 @@ export async function handleMemoryRecall(
       throw opError('scope_denied', `Entity "${entityParam}" is outside account_private account "${scope.accountId}".`, 'Query only entities belonging to this account.');
     }
   }
+
+  // Bi-temporal path: exact `as_of` / `known_as_of` / `include_invalidated` (zero future leakage).
+  if (biTemporalMode || temporalWindow) {
+    const factRows = await loadScopedFactsBiTemporal(deps.engine, scope, {
+      asOf,
+      knownAsOf,
+      includeInvalidated,
+      windowSinceUtc,
+      windowUntilUtc,
+      entity: entityParam ?? null,
+      limit: typeof body.limit === 'number' ? body.limit : 100,
+    });
+    const finalFacts = temporalWindow?.mode === 'recent_count' && temporalWindow.recent_count
+      ? factRows.slice(0, temporalWindow.recent_count)
+      : factRows;
+
+    let searchResults: Record<string, unknown>[] = [];
+    let cragMeta: unknown;
+    let relationalMeta: unknown;
+    let queryRetrievalMeta: Record<string, unknown> | undefined;
+    if (semanticQueryText) {
+      const qMeta: Record<string, unknown> = {};
+      const qCtx = buildInternalContext(deps, scope, { metaOut: qMeta });
+      const queryOp = requireOp('query');
+      const qRows = await withEngineScope(deps.engine, () =>
+        withRequestConfigSnapshot(deps.engine, () => queryOp.handler(qCtx, {
+          query: semanticQueryText,
+          source_id: scope.sourceId,
+          limit: typeof body.limit === 'number' ? body.limit : 20,
+          ...(windowSinceUtc ? { since: windowSinceUtc.toISOString().slice(0, 10) } : {}),
+          ...(windowUntilUtc ? { until: windowUntilUtc.toISOString().slice(0, 10) } : {}),
+          relational: body.relational !== false,
+          include_meta: true,
+          fields: 'full',
+        })),
+      );
+      queryRetrievalMeta = asObj(qMeta.retrieval);
+      cragMeta = queryRetrievalMeta.crag;
+      relationalMeta = queryRetrievalMeta.relational;
+      const qList = Array.isArray(qRows) ? qRows as Record<string, unknown>[] : [];
+      const qVisMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, qList.map(r => (typeof r.slug === 'string' ? r.slug : null)));
+      searchResults = qList.filter(r => {
+        const slug = typeof r.slug === 'string' ? r.slug : null;
+        if (!pageRowVisibleInScope(scope, slug, typeof r.source_id === 'string' ? r.source_id : scope.sourceId, r, qVisMap)) return false;
+        const meta = slug ? qVisMap.get(slug) : undefined;
+        if (knownAsOf && meta?.createdAt && meta.createdAt.getTime() > knownAsOf.getTime()) return false;
+        return true;
+      });
+    }
+
+    const temporalEdges = body.include_edges === true
+      ? await loadScopedTemporalEdges(deps.engine, scope, { asOf, knownAsOf, includeInvalidated, ref: entityParam ?? null, limit: 50 })
+      : undefined;
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        api_version: INTERNAL_API_VERSION,
+        source_id: scope.sourceId,
+        facts: finalFacts,
+        total: finalFacts.length,
+        ...(semanticQueryText || rawQueryText ? { results: searchResults } : {}),
+        ...(temporalEdges ? { temporal_edges: temporalEdges } : {}),
+        ...(cragMeta !== undefined ? { crag: cragMeta } : {}),
+        ...(relationalMeta !== undefined ? { relational: relationalMeta } : {}),
+        temporal_window: temporalWindow,
+        verification_notice: HISTORICAL_VERIFICATION_NOTICE,
+        degraded: false,
+        degraded_reasons: [],
+        meta: {
+          temporal_window: temporalWindow,
+          ...(asOf ? { as_of: asOf.toISOString() } : {}),
+          ...(knownAsOf ? { known_as_of: knownAsOf.toISOString() } : {}),
+          include_invalidated: includeInvalidated,
+          ...(queryRetrievalMeta ? { retrieval: queryRetrievalMeta } : {}),
+        },
+      },
+    };
+  }
+
+  const queryText = semanticQueryText;
+  const questionText = semanticQuestionText;
 
   const recallMeta: Record<string, unknown> = {};
   const ctx = buildInternalContext(deps, scope, { metaOut: recallMeta });
@@ -877,6 +1216,9 @@ export async function handleMemoryRecall(
     recallOut.search_degraded,
     queryRetrievalMeta?.degraded,
   ]);
+  const temporalEdges = body.include_edges === true
+    ? await loadScopedTemporalEdges(deps.engine, scope, { asOf: null, knownAsOf: null, includeInvalidated: false, ref: entityParam ?? null, limit: 50 })
+    : undefined;
 
   return {
     status: 200,
@@ -888,17 +1230,20 @@ export async function handleMemoryRecall(
       facts: filteredFacts,
       total: filteredFacts.length,
       ...(queryText ? { results: filteredResults } : {}),
+      ...(temporalEdges ? { temporal_edges: temporalEdges } : {}),
       ...(cragMeta !== undefined ? { crag: cragMeta } : {}),
       ...(relationalMeta !== undefined ? { relational: relationalMeta } : {}),
+      temporal_window: temporalWindow,
+      verification_notice: HISTORICAL_VERIFICATION_NOTICE,
       degraded: degradedReasons.length > 0,
       degraded_reasons: degradedReasons,
-      ...(Object.keys(recallMeta).length > 0 || queryRetrievalMeta ? { meta: { ...recallMeta, ...(queryRetrievalMeta ? { retrieval: queryRetrievalMeta } : {}) } } : {}),
+      ...(Object.keys(recallMeta).length > 0 || queryRetrievalMeta ? { meta: { ...recallMeta, temporal_window: temporalWindow, ...(queryRetrievalMeta ? { retrieval: queryRetrievalMeta } : {}) } } : { meta: { temporal_window: temporalWindow } }),
     },
   };
 }
 
 // ---------------------------------------------------------------------------
-// 6. Advanced Hybrid Search (query op: vector + CJK FTS + relational + CRAG + rerank)
+// 6. Advanced Hybrid Search (query op: vector + CJK FTS + relational + temporal + CRAG + rerank)
 // ---------------------------------------------------------------------------
 
 export async function handleMemorySearch(
@@ -906,21 +1251,37 @@ export async function handleMemorySearch(
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
-  const queryText = nonEmptyString(body.query);
-  if (!queryText) {
+  await ensureInternalCognitiveSchema(deps.engine);
+  const rawQueryText = nonEmptyString(body.query);
+  if (!rawQueryText) {
     throw opError('invalid_params', 'query must be a non-empty string.', 'Pass query text to search.');
   }
+  const knownAsOf = parseOptionalIso(body.known_as_of, 'known_as_of');
+  const temporalWindow = parseTemporalIntent(rawQueryText, {
+    timezone: body.timezone,
+    referenceTime: body.reference_time as Date | string | undefined,
+  });
+  const effectiveQuery = (temporalWindow?.semantic_query || rawQueryText);
+  const effectiveSince = typeof body.since === 'string' && body.since.trim()
+    ? body.since.trim()
+    : (temporalWindow?.since_utc ? temporalWindow.since_utc.slice(0, 10) : undefined);
+  const effectiveUntil = typeof body.until === 'string' && body.until.trim()
+    ? body.until.trim()
+    : (temporalWindow?.until_utc ? temporalWindow.until_utc.slice(0, 10) : undefined);
+  const windowSinceUtc = parseOptionalIso(typeof body.since === 'string' ? body.since : temporalWindow?.since_utc, 'since');
+  const windowUntilUtc = parseOptionalIso(typeof body.until === 'string' ? body.until : temporalWindow?.until_utc, 'until');
+
   const metaOut: Record<string, unknown> = {};
   const ctx = buildInternalContext(deps, scope, { metaOut });
   const queryOp = requireOp('query');
   const rawRows = await withEngineScope(deps.engine, () =>
     withRequestConfigSnapshot(deps.engine, () => queryOp.handler(ctx, {
-      query: queryText,
+      query: effectiveQuery,
       source_id: scope.sourceId,
       ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
       ...(typeof body.offset === 'number' ? { offset: body.offset } : {}),
-      ...(typeof body.since === 'string' ? { since: body.since } : {}),
-      ...(typeof body.until === 'string' ? { until: body.until } : {}),
+      ...(effectiveSince ? { since: effectiveSince } : {}),
+      ...(effectiveUntil ? { until: effectiveUntil } : {}),
       ...(Array.isArray(body.types) ? { types: body.types } : {}),
       ...(body.where && typeof body.where === 'object' ? { where: body.where } : {}),
       ...(typeof body.detail === 'string' ? { detail: body.detail } : {}),
@@ -945,15 +1306,18 @@ export async function handleMemorySearch(
     scope.sourceId,
     rawList.map(r => (typeof r.slug === 'string' ? r.slug : null)),
   );
-  const rows = rawList.filter(r =>
-    pageRowVisibleInScope(
-      scope,
-      typeof r.slug === 'string' ? r.slug : null,
-      typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
-      r,
-      visMap,
-    ),
-  );
+  const rows = rawList.filter(r => {
+    const slug = typeof r.slug === 'string' ? r.slug : null;
+    if (!pageRowVisibleInScope(scope, slug, typeof r.source_id === 'string' ? r.source_id : scope.sourceId, r, visMap)) {
+      return false;
+    }
+    const meta = slug ? visMap.get(slug) : undefined;
+    if (knownAsOf && meta?.createdAt && meta.createdAt.getTime() > knownAsOf.getTime()) return false;
+    const pageTs = meta?.ingestedAt ?? meta?.createdAt;
+    if (pageTs && windowSinceUtc && pageTs.getTime() < windowSinceUtc.getTime()) return false;
+    if (pageTs && windowUntilUtc && pageTs.getTime() > windowUntilUtc.getTime()) return false;
+    return true;
+  });
   const degradedReasons = collectDegradedReasons([retrievalMeta.degraded]);
 
   return {
@@ -964,11 +1328,13 @@ export async function handleMemorySearch(
       source_id: scope.sourceId,
       results: rows,
       total: rows.length,
+      temporal_window: temporalWindow,
+      verification_notice: HISTORICAL_VERIFICATION_NOTICE,
       ...(retrievalMeta.crag !== undefined ? { crag: retrievalMeta.crag } : {}),
       ...(retrievalMeta.relational !== undefined ? { relational: retrievalMeta.relational } : {}),
       degraded: degradedReasons.length > 0,
       degraded_reasons: degradedReasons,
-      meta: retrievalMeta,
+      meta: { ...retrievalMeta, temporal_window: temporalWindow },
     },
   };
 }
@@ -1124,6 +1490,18 @@ export async function handlePagesHistory(
   };
 
   const result = await withEngineScope(deps.engine, () => op.handler(ctx, params));
+  const temporalEdges = kind === 'links'
+    ? await (async () => {
+        await ensureInternalCognitiveSchema(deps.engine);
+        return loadScopedTemporalEdges(deps.engine, scope, {
+          asOf: parseOptionalIso(body.as_of, 'as_of'),
+          knownAsOf: parseOptionalIso(body.known_as_of, 'known_as_of'),
+          includeInvalidated: body.include_invalidated === true || body.include_ended === true || body.status === 'all',
+          ref: slug,
+          limit: 50,
+        });
+      })()
+    : undefined;
   return {
     status: 200,
     body: {
@@ -1134,6 +1512,7 @@ export async function handlePagesHistory(
       kind,
       scope_verification: 'internal_direct_scoped',
       result,
+      ...(temporalEdges ? { temporal_edges: temporalEdges } : {}),
     },
   };
 }
