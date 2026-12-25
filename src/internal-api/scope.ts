@@ -76,7 +76,7 @@ export function agentPrivateRefMatchesSubject(ref: string, subjectId: string): b
   return false;
 }
 
-function accountPrivateRefMatchesScope(ref: string | null | undefined, scope: NormalizedScope): boolean {
+export function accountPrivateRefMatchesScope(ref: string | null | undefined, scope: NormalizedScope): boolean {
   if (!ref) return true;
   const r = ref.trim().toLowerCase();
   if (scope.entity && r !== scope.entity.toLowerCase()) return false;
@@ -124,8 +124,8 @@ export function encodeScopeTag(domain: MemoryDomain, subjectId: string, accountI
  */
 export function scopeTagEquals(storedTag: string | null | undefined, scope: NormalizedScope): boolean {
   if (!storedTag) return true;
-  if (storedTag === scope.scopeTag) return true;
-  if (scope.domain === 'shared_knowledge' && storedTag.startsWith(`${SCOPE_TAG_PREFIX}shared_knowledge:`)) {
+  if (storedTag.toLowerCase() === scope.scopeTag.toLowerCase()) return true;
+  if (scope.domain === 'shared_knowledge' && storedTag.toLowerCase().startsWith(`${SCOPE_TAG_PREFIX}shared_knowledge:`)) {
     return true;
   }
   return false;

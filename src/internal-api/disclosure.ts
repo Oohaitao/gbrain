@@ -22,7 +22,17 @@ import { parseSkillFrontmatter } from '../core/skill-frontmatter.ts';
 import { parseKnownAsOf, readPageAtTime } from '../core/belief/page-at-time.ts';
 import { withEngineScope } from '../core/engine-scope.ts';
 import { ensureInternalCognitiveSchema } from './schema.ts';
-import { isRestrictedPrivateSlug, pageVisibleInScope, validateScope } from './scope.ts';
+import {
+  accountPrivateRefMatchesScope,
+  agentPrivateRefMatchesSubject,
+  isAccountPrivateSlug,
+  isAgentPrivateSlug,
+  isRestrictedPrivateSlug,
+  pageVisibleInScope,
+  parseScopeTag,
+  scopeTagEquals,
+  validateScope,
+} from './scope.ts';
 import { tokenOverlapScore } from './reconcile.ts';
 import { parseTemporalIntent } from './temporal-zh.ts';
 import {
@@ -47,6 +57,16 @@ function resolveTrustedSkillsDir(deps: { config: GBrainConfig; skillsDir?: strin
   return envDir || undefined;
 }
 
+function mergeSkillMeta(rawFlags: Record<string, unknown>, parsed: unknown): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...rawFlags };
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v !== undefined) merged[k] = v;
+    }
+  }
+  return merged;
+}
+
 function buildSkillEntryFromDir(
   skillsDir: string,
   skillName: string,
@@ -62,7 +82,7 @@ function buildSkillEntryFromDir(
     const rawMd = readFileSync(absMd, 'utf8');
     const parsed = parseSkillFrontmatter(rawMd);
     const rawFlags = parseRawSkillFrontmatterFlags(rawMd);
-    meta = { ...rawFlags, ...(parsed ? (parsed as unknown as Record<string, unknown>) : {}) };
+    meta = mergeSkillMeta(rawFlags, parsed);
   } catch {
     return null;
   }
@@ -189,11 +209,68 @@ function isSkillMetaActiveAndVisible(meta: Record<string, unknown>, scope: Norma
   if (typeof meta.expires_at === 'string' && Number.isFinite(Date.parse(meta.expires_at))) {
     if (Date.parse(meta.expires_at) <= Date.now()) return false;
   }
-  const isPrivateSkill = meta.private === true || meta.visibility === 'private';
-  if (isPrivateSkill && scope.visibility !== 'private') return false;
-  if (typeof meta.scope_tag === 'string' && meta.scope_tag.trim() && meta.scope_tag.trim() !== scope.scopeTag) {
-    return false;
+
+  const rawScopeTag = nonEmptyString(meta.scope_tag ?? meta.gbrain_scope_tag);
+  const rawOwnerSubject = nonEmptyString(meta.owner_subject_id ?? meta.subject_id ?? meta.owner);
+  const rawAccountId = meta.account_id !== undefined && meta.account_id !== null
+    ? nonEmptyString(String(meta.account_id))
+    : undefined;
+  const rawPeerId = nonEmptyString(meta.peer_id);
+  const rawDomain = nonEmptyString(meta.domain)?.toLowerCase();
+  const rawVis = nonEmptyString(meta.visibility)?.toLowerCase();
+  const parsedTag = rawScopeTag ? parseScopeTag(rawScopeTag) : null;
+
+  if (rawScopeTag) {
+    if (!parsedTag) return false;
+    if (!scopeTagEquals(rawScopeTag, scope)) return false;
   }
+
+  const isPrivateSkill =
+    meta.private === true ||
+    rawVis === 'private' ||
+    Boolean(parsedTag && parsedTag.domain !== 'shared_knowledge') ||
+    Boolean((rawOwnerSubject || rawAccountId) && rawVis !== 'world');
+
+  if (!isPrivateSkill) return true;
+
+  // Private skills are strictly fail-closed: caller must be private AND skill must declare valid matching ownership.
+  if (scope.visibility !== 'private') return false;
+  if (!rawScopeTag && !rawOwnerSubject && !rawAccountId) return false;
+  if (rawDomain && rawDomain !== scope.domain) return false;
+
+  if (rawAccountId) {
+    if (scope.domain !== 'account_private') return false;
+    const acctMatch =
+      accountPrivateRefMatchesScope(rawAccountId, scope) ||
+      (scope.accountId ?? '').toLowerCase() === rawAccountId.toLowerCase();
+    if (!acctMatch) return false;
+  }
+
+  if (rawOwnerSubject) {
+    if (scope.domain === 'agent_private') {
+      if (isAccountPrivateSlug(rawOwnerSubject)) return false;
+      const agentMatch =
+        agentPrivateRefMatchesSubject(rawOwnerSubject, scope.subjectId) ||
+        (isAgentPrivateSlug(scope.subjectId) && agentPrivateRefMatchesSubject(scope.subjectId, rawOwnerSubject));
+      if (!agentMatch) return false;
+    } else if (scope.domain === 'account_private') {
+      if (isAgentPrivateSlug(rawOwnerSubject)) return false;
+      const acctMatch =
+        accountPrivateRefMatchesScope(rawOwnerSubject, scope) ||
+        rawOwnerSubject.toLowerCase() === scope.subjectId.toLowerCase();
+      if (!acctMatch) return false;
+    } else if (scope.domain === 'user_fact') {
+      if (isAgentPrivateSlug(rawOwnerSubject) || isAccountPrivateSlug(rawOwnerSubject)) return false;
+      if (rawOwnerSubject.toLowerCase() !== scope.subjectId.toLowerCase()) return false;
+    } else if (scope.domain === 'peer_relation') {
+      if (isAgentPrivateSlug(rawOwnerSubject) || isAccountPrivateSlug(rawOwnerSubject)) return false;
+      if (rawOwnerSubject.toLowerCase() !== scope.subjectId.toLowerCase()) return false;
+      if (rawPeerId && rawPeerId.toLowerCase() !== (scope.peerId ?? '').toLowerCase()) return false;
+    } else {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -293,7 +370,7 @@ export async function findMatchingActiveSkills(
             const rawMd = readFileSync(absMd, 'utf8');
             const parsed = parseSkillFrontmatter(rawMd);
             const rawFlags = parseRawSkillFrontmatterFlags(rawMd);
-            meta = { ...rawFlags, ...(parsed ? (parsed as unknown as Record<string, unknown>) : {}) };
+            meta = mergeSkillMeta(rawFlags, parsed);
           } catch {
             continue;
           }
@@ -718,7 +795,7 @@ export async function handleMemoryExpand(
       const sameScope = allScopedFacts.filter(f =>
         f.fact_id !== fid &&
         (includeInvalidated || !f.is_invalidated) &&
-        (anchor.entity_slug ? f.entity_slug === anchor.entity_slug : true),
+        (anchor.entity_slug ? f.entity_slug?.toLowerCase() === anchor.entity_slug.toLowerCase() : true),
       );
       const anchorMs = Date.parse(anchor.valid_from ?? anchor.ingested_at);
       const before = sameScope

@@ -172,7 +172,7 @@ export async function loadScopedFactsBiTemporal(
        LEFT JOIN facts sup ON sup.id = f.superseded_by
        LEFT JOIN internal_memory_meta sup_meta ON sup_meta.source_id = f.source_id AND sup_meta.fact_id = f.superseded_by
       WHERE f.source_id = $1
-        AND ($2::text IS NULL OR f.entity_slug = $2::text)
+        AND ($2::text IS NULL OR LOWER(f.entity_slug) = LOWER($2::text))
         AND ($3::boolean = true OR f.visibility = 'world')
       ORDER BY f.id DESC
       LIMIT $4`,
@@ -324,7 +324,7 @@ export async function loadScopedTemporalEdges(
        FROM internal_temporal_edges e
        LEFT JOIN internal_temporal_edges sup ON sup.id = e.superseded_by
       WHERE e.source_id = $1 AND e.scope_tag = $2
-        AND ($3::text IS NULL OR e.from_ref = $3::text OR e.to_ref = $3::text)
+        AND ($3::text IS NULL OR LOWER(e.from_ref) = LOWER($3::text) OR LOWER(e.to_ref) = LOWER($3::text))
       ORDER BY e.ingested_at DESC
       LIMIT $4`,
     [scope.sourceId, scope.scopeTag, opts.ref ?? null, limit * 2],
@@ -457,7 +457,7 @@ export async function cascadeWithdrawDerived(
       `UPDATE internal_temporal_edges
           SET invalid_at = COALESCE(invalid_at, now())
         WHERE source_id = $1 AND scope_tag = $2
-          AND (from_ref = $3 OR to_ref = $3 OR from_ref = $4 OR to_ref = $4)
+          AND (LOWER(from_ref) = LOWER($3) OR LOWER(to_ref) = LOWER($3) OR LOWER(from_ref) = LOWER($4) OR LOWER(to_ref) = LOWER($4))
           AND invalid_at IS NULL
         RETURNING id`,
       [scope.sourceId, scope.scopeTag, target.slug, `page:${target.slug}`],

@@ -1066,4 +1066,144 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
     });
     expect(expRogue.status).toBe(403);
   }, 30_000);
+
+  test('P0-A, P0-B, P1-A. Private skill strict ownership, case-insensitive entity_slug, and conservative lexical UPDATE threshold', async () => {
+    const writeSkill = (dirName: string, fm: string) => {
+      const sdir = join(skillsDir, dirName);
+      mkdirSync(sdir, { recursive: true });
+      writeFileSync(join(sdir, 'SKILL.md'), `---\n${fm}\n---\n\n# ${dirName}\n`, 'utf8');
+    };
+
+    // P0-A: Private skills must fail closed unless scope_tag / owner_subject_id / account_id matches caller.
+    writeSkill(
+      'agent-b-secret-skill',
+      'name: agent-b-secret-skill\ndescription: Agent B private skill\nvisibility: private\nowner_subject_id: openmausbot-self-agentB-0\ntriggers:\n  - secret-deploy',
+    );
+    writeSkill(
+      'unowned-private-skill',
+      'name: unowned-private-skill\ndescription: Private skill missing owner\nvisibility: private\ntriggers:\n  - secret-deploy',
+    );
+    writeSkill(
+      'acct-55-private-skill',
+      'name: acct-55-private-skill\ndescription: Account 55 private skill\nvisibility: private\naccount_id: 55\ntriggers:\n  - secret-deploy',
+    );
+
+    const agentB = { subject_id: 'openmausbot-self-agentB-0', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-agentB-0' };
+    const agentBShort = { subject_id: 'agentB', domain: 'agent_private', visibility: 'private' };
+    const agentPd = { subject_id: 'openmausbot-self-pd-0', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-pd-0' };
+    const acct55 = { subject_id: 'acct-55', account_id: '55', domain: 'account_private', visibility: 'private' };
+    const acct56 = { subject_id: 'acct-56', account_id: '56', domain: 'account_private', visibility: 'private' };
+    const shared = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+
+    const pdIdx = await req('POST', '/internal/v1/memories/index', { scope: agentPd, query: 'secret-deploy', include_skills: true });
+    expect(pdIdx.status).toBe(200);
+    expect(pdIdx.json.skills.map((s: any) => s.name)).not.toContain('agent-b-secret-skill');
+    expect(pdIdx.json.skills.map((s: any) => s.name)).not.toContain('unowned-private-skill');
+    expect(pdIdx.json.skills.map((s: any) => s.name)).not.toContain('acct-55-private-skill');
+
+    for (const sName of ['agent-b-secret-skill', 'unowned-private-skill', 'acct-55-private-skill']) {
+      const pdExp = await req('POST', '/internal/v1/memories/expand', { scope: agentPd, ids: [`skill:${sName}`], level: 'L2' });
+      expect(pdExp.status).toBe(403);
+      expect(pdExp.json.code).toBe('scope_denied');
+      const shExp = await req('POST', '/internal/v1/memories/expand', { scope: shared, ids: [`skill:${sName}`], level: 'L2' });
+      expect(shExp.status).toBe(403);
+    }
+
+    const bIdx = await req('POST', '/internal/v1/memories/index', { scope: agentB, query: 'secret-deploy', include_skills: true });
+    expect(bIdx.status).toBe(200);
+    expect(bIdx.json.skills.map((s: any) => s.name)).toContain('agent-b-secret-skill');
+    expect(bIdx.json.skills.map((s: any) => s.name)).not.toContain('unowned-private-skill');
+    expect(bIdx.json.skills.map((s: any) => s.name)).not.toContain('acct-55-private-skill');
+
+    const bExp = await req('POST', '/internal/v1/memories/expand', { scope: agentB, ids: ['skill:agent-b-secret-skill'], level: 'L2' });
+    expect(bExp.status).toBe(200);
+    expect(bExp.json.items[0].name).toBe('agent-b-secret-skill');
+
+    const bShortExp = await req('POST', '/internal/v1/memories/expand', { scope: agentBShort, ids: ['skill:agent-b-secret-skill'], level: 'L2' });
+    expect(bShortExp.status).toBe(200);
+
+    const a55Exp = await req('POST', '/internal/v1/memories/expand', { scope: acct55, ids: ['skill:acct-55-private-skill'], level: 'L2' });
+    expect(a55Exp.status).toBe(200);
+    const a56Exp = await req('POST', '/internal/v1/memories/expand', { scope: acct56, ids: ['skill:acct-55-private-skill'], level: 'L2' });
+    expect(a56Exp.status).toBe(403);
+
+    // P0-B: Mixed-case entity_slug ("openmausbot-self-agentA-0") reconciles & recalls bi-temporally against lowercased DB rows.
+    const agentA = { subject_id: 'openmausbot-self-agentA-0', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-agentA-0' };
+    const a1 = await req('POST', '/internal/v1/memories/write', {
+      scope: agentA,
+      request_id: randomUUID(),
+      valid_from: '2026-10-01T00:00:00Z',
+      ingested_at: '2026-10-01T00:00:00Z',
+      fact: 'AgentA perp margin buffer stays at 25% during Asia session.',
+      provenance: 'agenta/1',
+    });
+    expect(a1.status).toBe(200);
+    expect(a1.json.reconcile_action).toBe('ADD');
+    const a1Id = String(a1.json.fact_id);
+
+    const aDup = await req('POST', '/internal/v1/memories/write', {
+      scope: agentA,
+      request_id: randomUUID(),
+      fact: 'AgentA perp margin buffer stays at 25% during Asia session!',
+      provenance: 'agenta/dup',
+    });
+    expect(aDup.status).toBe(200);
+    expect(aDup.json.reconcile_action).toBe('NOOP');
+    expect(String(aDup.json.fact_id)).toBe(a1Id);
+
+    const aSup = await req('POST', '/internal/v1/memories/write', {
+      scope: agentA,
+      request_id: randomUUID(),
+      valid_from: '2026-10-10T00:00:00Z',
+      ingested_at: '2026-10-10T00:00:00Z',
+      fact: 'AgentA perp margin buffer changed to 40% during Asia session.',
+      provenance: 'agenta/sup',
+    });
+    expect(aSup.status).toBe(200);
+    expect(aSup.json.reconcile_action).toBe('SUPERSEDE');
+    expect(aSup.json.superseded_ids).toContain(a1Id);
+    const aSupId = String(aSup.json.fact_id);
+
+    const aRecallAsOf = await req('POST', '/internal/v1/memories/recall', {
+      scope: agentA,
+      entity: 'openmausbot-self-agentA-0',
+      as_of: '2026-10-05T00:00:00Z',
+    });
+    expect(aRecallAsOf.status).toBe(200);
+    expect(aRecallAsOf.json.facts.map((f: any) => f.fact_id)).toEqual([a1Id]);
+
+    const aRecallKnown = await req('POST', '/internal/v1/memories/recall', {
+      scope: agentA,
+      entity: 'openmausbot-self-agentA-0',
+      known_as_of: '2026-10-15T00:00:00Z',
+    });
+    expect(aRecallKnown.status).toBe(200);
+    expect(aRecallKnown.json.facts.map((f: any) => f.fact_id)).toEqual([aSupId]);
+
+    // P1-A: Two distinct facts sharing a template prefix under lexical fallback MUST both ADD (not auto-UPDATE).
+    const prefixScope = { subject_id: 'prefix-bot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-prefix-bot' };
+    const p1 = await req('POST', '/internal/v1/memories/write', {
+      scope: prefixScope,
+      request_id: randomUUID(),
+      fact: 'Node client Phase 2 memory alpha: funding spike caution.',
+      provenance: 'prefix/1',
+    });
+    const p2 = await req('POST', '/internal/v1/memories/write', {
+      scope: prefixScope,
+      request_id: randomUUID(),
+      fact: 'Node client Phase 2 memory beta: macro CPI event window.',
+      provenance: 'prefix/2',
+    });
+    expect(p1.status).toBe(200);
+    expect(p1.json.reconcile_action).toBe('ADD');
+    expect(p2.status).toBe(200);
+    expect(p2.json.reconcile_action).toBe('ADD');
+    expect(p2.json.superseded_ids).toEqual([]);
+
+    const prefixRecall = await req('POST', '/internal/v1/memories/recall', { scope: prefixScope, entity: 'openmausbot-self-prefix-bot' });
+    expect(prefixRecall.status).toBe(200);
+    const activeIds = prefixRecall.json.facts.map((f: any) => String(f.id ?? f.fact_id));
+    expect(activeIds).toContain(String(p1.json.fact_id));
+    expect(activeIds).toContain(String(p2.json.fact_id));
+  }, 30_000);
 });

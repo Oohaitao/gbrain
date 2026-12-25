@@ -329,7 +329,7 @@ export async function reconcileFactCandidate(
         AND f.visibility = $2
         AND f.expired_at IS NULL
         AND (f.valid_until IS NULL OR f.valid_until > now())
-        AND ($3::text IS NULL OR f.entity_slug = $3::text)
+        AND ($3::text IS NULL OR LOWER(f.entity_slug) = LOWER($3::text))
       ORDER BY f.id DESC
       LIMIT 80`,
     [scope.sourceId, scope.visibility, input.entity],
@@ -463,7 +463,7 @@ export async function reconcileFactCandidate(
     };
   }
 
-  if ((best.vectorSim ?? 0) >= 0.80 || best.lexicalSim >= 0.50 || best.isExpansion) {
+  if ((best.vectorSim ?? 0) >= 0.80 || best.lexicalSim >= 0.72 || best.isExpansion) {
     return {
       action: 'UPDATE',
       targetId: bestId,
