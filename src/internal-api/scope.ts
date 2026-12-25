@@ -104,6 +104,9 @@ function cleanId(raw: unknown, field: string, maxLen = 160): string {
 }
 
 export function encodeScopeTag(domain: MemoryDomain, subjectId: string, accountId?: string, peerId?: string): string {
+  if (domain === 'shared_knowledge') {
+    return `${SCOPE_TAG_PREFIX}shared_knowledge:world`;
+  }
   if (domain === 'account_private') {
     return `${SCOPE_TAG_PREFIX}account_private:${accountId ?? subjectId}`;
   }
@@ -112,6 +115,20 @@ export function encodeScopeTag(domain: MemoryDomain, subjectId: string, accountI
     return `${SCOPE_TAG_PREFIX}peer_relation:${pair}`;
   }
   return `${SCOPE_TAG_PREFIX}${domain}:${subjectId}`;
+}
+
+/**
+ * Check whether a stored `scope_tag` belongs to the caller's normalized scope.
+ * Unifies `shared_knowledge` across all caller `subject_id`s (including legacy
+ * `gbrain-scope:v1:shared_knowledge:<caller>` tags written before P0-1).
+ */
+export function scopeTagEquals(storedTag: string | null | undefined, scope: NormalizedScope): boolean {
+  if (!storedTag) return true;
+  if (storedTag === scope.scopeTag) return true;
+  if (scope.domain === 'shared_knowledge' && storedTag.startsWith(`${SCOPE_TAG_PREFIX}shared_knowledge:`)) {
+    return true;
+  }
+  return false;
 }
 
 export interface ParsedScopeTag {
@@ -403,6 +420,7 @@ export function factVisibleInScope(
 export function pageVisibleInScope(
   scope: NormalizedScope,
   row: { source_id?: string | null; slug?: string | null; visibility?: string | null; frontmatter?: Record<string, unknown> | null },
+  opts: { strictDomainOnly?: boolean } = {},
 ): boolean {
   if (row.source_id && row.source_id !== scope.sourceId) return false;
   const fm = row.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter : null;
@@ -410,12 +428,13 @@ export function pageVisibleInScope(
   const rawVis = typeof row.visibility === 'string' && row.visibility.trim() ? row.visibility.trim().toLowerCase() : undefined;
   const explicitVis = rawVis ?? fmVis;
   const slug = row.slug ?? null;
+  const domains = opts.strictDomainOnly ? [scope.domain] : scope.allowedDomains;
 
   // If the page carries an explicit internal scope tag in frontmatter, enforce it directly.
   const fmTag = fm ? parseScopeTag(fm[FRONTMATTER_SCOPE_TAG_KEY]) : null;
   if (fmTag) {
     const effectiveVis = explicitVis ?? (fmTag.domain === 'shared_knowledge' ? 'world' : 'private');
-    if (!scopeTagMatches(fmTag, scope, effectiveVis, scope.allowedDomains)) return false;
+    if (!scopeTagMatches(fmTag, scope, effectiveVis, domains)) return false;
     if (fmTag.domain === 'shared_knowledge' && isRestrictedPrivateSlug(slug)) return false;
     return true;
   }
@@ -427,9 +446,9 @@ export function pageVisibleInScope(
   if (scope.domain === 'agent_private') {
     if (isAccountPrivateSlug(slug)) return false;
     const isOwnRestricted = Boolean(slug && isAgentPrivateSlug(slug));
-    // Explicit world page (not a private agent slug): allowed only if shared_knowledge is also in allowedDomains.
+    // Explicit world page (not a private agent slug): allowed only if shared_knowledge is also in allowedDomains (never on strictDomainOnly).
     if (explicitVis === 'world' || (explicitVis === undefined && !isOwnRestricted)) {
-      return scope.allowedDomains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
+      return !opts.strictDomainOnly && domains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
     }
     // Private page or legacy untagged agent_private anchor page: verify strict subject/entity ownership.
     if (scope.entity && slug?.toLowerCase() !== scope.entity.toLowerCase()) return false;
@@ -441,7 +460,7 @@ export function pageVisibleInScope(
     if (isAgentPrivateSlug(slug)) return false;
     const isOwnRestricted = Boolean(slug && isAccountPrivateSlug(slug));
     if (explicitVis === 'world' || (explicitVis === undefined && !isOwnRestricted)) {
-      return scope.allowedDomains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
+      return !opts.strictDomainOnly && domains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
     }
     // Private page or legacy untagged account_private anchor page: verify strict account ownership.
     return accountPrivateRefMatchesScope(slug, scope);
@@ -449,6 +468,7 @@ export function pageVisibleInScope(
 
   // user_fact / peer_relation
   if (explicitVis === 'private' && scope.visibility !== 'private') return false;
+  if (opts.strictDomainOnly && explicitVis === 'world' && scope.visibility === 'private') return false;
   if (isAccountPrivateSlug(slug) || isAgentPrivateSlug(slug)) return false;
   return true;
 }

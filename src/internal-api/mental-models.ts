@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../core/engine.ts';
 import { opError } from '../core/ops/contract.ts';
 import { ensureInternalCognitiveSchema } from './schema.ts';
-import { factVisibleInScope, isRestrictedPrivateSlug, pageVisibleInScope, validateScope } from './scope.ts';
+import { factVisibleInScope, isRestrictedPrivateSlug, pageVisibleInScope, scopeTagEquals, validateScope } from './scope.ts';
 import { loadScopedFactsBiTemporal } from './bitemporal.ts';
 import type {
   MentalModelCausalLink,
@@ -143,7 +143,7 @@ async function assertRefsWithinScope(engine: BrainEngine, scope: NormalizedScope
         throw opError('scope_denied', `Referenced fact:${id} is missing or outside caller scope.`, 'Reference only facts within your declared 5D scope.');
       }
       const ok = factVisibleInScope(scope, row, { strictDomainOnly: true }) &&
-        (!row.meta_scope_tag || row.meta_scope_tag === scope.scopeTag);
+        scopeTagEquals(row.meta_scope_tag, scope);
       if (!ok) {
         throw opError('scope_denied', `Referenced fact:${id} belongs to a different scope.`, 'Reference only facts within your declared 5D scope.');
       }

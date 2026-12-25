@@ -53,6 +53,7 @@ import {
   isAgentPrivateSlug,
   isRestrictedPrivateSlug,
   pageVisibleInScope,
+  scopeTagEquals,
   screenInternalWriteSecrets,
   validateScope,
 } from './scope.ts';
@@ -62,6 +63,7 @@ export interface InternalHandlerDeps {
   config: GBrainConfig;
   secretMode: InternalSecretMode;
   transport: { kind: InternalTransportKind; bind: string };
+  skillsDir?: string;
   log: (line: string) => void;
 }
 
@@ -195,6 +197,8 @@ interface DbPageMeta {
   pageReaders: string[] | null;
   createdAt: Date | null;
   ingestedAt: Date | null;
+  withdrawn: boolean;
+  withdrawnAt: Date | null;
 }
 
 interface DbFactMeta {
@@ -226,24 +230,31 @@ async function loadPageVisibilityMap(
   sourceId: string,
   slugs: Iterable<string | null | undefined>,
 ): Promise<Map<string, DbPageMeta>> {
+  await ensureInternalCognitiveSchema(engine);
   const unique = [...new Set([...slugs].filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(s => s.trim()))];
   const map = new Map<string, DbPageMeta>();
   if (unique.length === 0) return map;
-  const rows = await engine.executeRaw<{ slug: string; frontmatter: unknown; page_readers: unknown; created_at: unknown; ingested_at: unknown }>(
-    `SELECT slug, frontmatter, page_readers, created_at, ingested_at
-       FROM pages
-      WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL`,
+  const rows = await engine.executeRaw<{
+    slug: string; frontmatter: unknown; page_readers: unknown; created_at: unknown; ingested_at: unknown; withdrawn_at: unknown;
+  }>(
+    `SELECT p.slug, p.frontmatter, p.page_readers, p.created_at, p.ingested_at, wp.withdrawn_at
+       FROM pages p
+       LEFT JOIN internal_withdrawn_pages wp ON wp.source_id = p.source_id AND wp.slug = p.slug
+      WHERE p.source_id = $1 AND p.slug = ANY($2::text[]) AND p.deleted_at IS NULL`,
     [sourceId, unique],
   );
   for (const row of rows) {
     const cMs = row.created_at ? Date.parse(String(row.created_at)) : NaN;
     const iMs = row.ingested_at ? Date.parse(String(row.ingested_at)) : NaN;
+    const wMs = row.withdrawn_at ? Date.parse(String(row.withdrawn_at)) : NaN;
     map.set(row.slug, {
       slug: row.slug,
       frontmatter: parseJsonObject(row.frontmatter),
       pageReaders: Array.isArray(row.page_readers) ? row.page_readers.filter((v): v is string => typeof v === 'string') : null,
       createdAt: Number.isFinite(cMs) ? new Date(cMs) : null,
       ingestedAt: Number.isFinite(iMs) ? new Date(iMs) : null,
+      withdrawn: row.withdrawn_at !== null && row.withdrawn_at !== undefined,
+      withdrawnAt: Number.isFinite(wMs) ? new Date(wMs) : null,
     });
   }
   return map;
@@ -281,8 +292,8 @@ function pageRowVisibleInScope(
   const trimmedSlug = typeof slug === 'string' ? slug.trim() : '';
   if (!trimmedSlug) return false;
   const meta = visMap.get(trimmedSlug);
-  // Fail-closed: never treat a missing DB row as world-visible.
-  if (!meta) return false;
+  // Fail-closed: never treat a missing or withdrawn DB row as visible.
+  if (!meta || meta.withdrawn) return false;
   if (meta.pageReaders && meta.pageReaders.length > 0 && scope.visibility === 'world') return false;
   const fm = meta.frontmatter ?? parseJsonObject(inlineRow.frontmatter);
   const inlineVis = typeof inlineRow.visibility === 'string' && inlineRow.visibility.trim()
@@ -435,6 +446,81 @@ export async function handleHealth(
 // 2. Memory Write (fact | document) with 5D scope + secret scanning
 // ---------------------------------------------------------------------------
 
+async function handleDocumentWrite(
+  deps: InternalHandlerDeps,
+  scope: NormalizedScope,
+  body: Record<string, unknown>,
+  requestId: string,
+  contentOrigin: 'user_said' | 'inferred' | 'tool_output',
+  untrustedExternal: boolean,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const slug = nonEmptyString(body.slug);
+  const content = typeof body.content === 'string' ? body.content : '';
+  if (!slug || !content.trim()) {
+    throw opError('invalid_params', 'Document write requires non-empty slug and content.', 'Pass slug and content strings.');
+  }
+  assertWriteBoundary(scope, { slug, visibility: typeof body.visibility === 'string' ? body.visibility : scope.visibility });
+  assertWorldDocumentNotPrivateFrontmatter(content, scope);
+  const screened = screenInternalWriteSecrets('memories.write:document', { content }, deps.secretMode);
+  const contentToStore = ensurePrivateDocumentFrontmatter(screened.fields.content, scope);
+  const ctx = buildInternalContext(deps, scope);
+  const putOp = requireOp('put_page');
+  try {
+    const result = asObj(await withEngineScope(deps.engine, () => putOp.handler(ctx, {
+      slug,
+      content: contentToStore,
+      source_id: scope.sourceId,
+      request_id: requestId,
+      content_origin: contentOrigin,
+      wait_ms: typeof body.wait_ms === 'number' ? body.wait_ms : 30_000,
+      ...(typeof body.expected_revision === 'string' ? { expected_revision: body.expected_revision } : {}),
+      ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+    })));
+    const state = typeof result.state === 'string' ? result.state : 'committed';
+    if (state === 'committed') {
+      await deps.engine.executeRaw(
+        `DELETE FROM internal_withdrawn_pages WHERE source_id = $1 AND slug = $2`,
+        [scope.sourceId, slug],
+      );
+    }
+    return {
+      status: state === 'committed' ? 200 : 202,
+      body: {
+        ok: true,
+        api_version: INTERNAL_API_VERSION,
+        kind: 'document',
+        write_status: classifyWriteStatus(state),
+        ...result,
+        source_id: result.source_id ?? scope.sourceId,
+        request_id: result.request_id ?? requestId,
+        client_request_id: result.client_request_id ?? requestId,
+        untrusted_external: untrustedExternal,
+        ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
+      },
+    };
+  } catch (err) {
+    if (err instanceof OperationError && err.code === 'write_pending' && err.writeRequest) {
+      return {
+        status: 202,
+        body: {
+          ok: true,
+          api_version: INTERNAL_API_VERSION,
+          kind: 'document',
+          write_status: 'pending',
+          state: err.writeRequest.state ?? 'queued',
+          slug,
+          source_id: scope.sourceId,
+          request_id: err.writeRequest.request_id ?? requestId,
+          client_request_id: requestId,
+          write_request: err.writeRequest,
+          ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
+        },
+      };
+    }
+    throw err;
+  }
+}
+
 export async function handleMemoryWrite(
   deps: InternalHandlerDeps,
   body: Record<string, unknown>,
@@ -449,65 +535,7 @@ export async function handleMemoryWrite(
     : (body.content_origin === 'user_said' || body.content_origin === 'inferred' ? body.content_origin : 'inferred');
 
   if (writeKind === 'document') {
-    const slug = nonEmptyString(body.slug);
-    const content = typeof body.content === 'string' ? body.content : '';
-    if (!slug || !content.trim()) {
-      throw opError('invalid_params', 'Document write requires non-empty slug and content.', 'Pass slug and content strings.');
-    }
-    assertWriteBoundary(scope, { slug, visibility: typeof body.visibility === 'string' ? body.visibility : scope.visibility });
-    assertWorldDocumentNotPrivateFrontmatter(content, scope);
-    const screened = screenInternalWriteSecrets('memories.write:document', { content }, deps.secretMode);
-    const contentToStore = ensurePrivateDocumentFrontmatter(screened.fields.content, scope);
-    const ctx = buildInternalContext(deps, scope);
-    const putOp = requireOp('put_page');
-    try {
-      const result = asObj(await withEngineScope(deps.engine, () => putOp.handler(ctx, {
-        slug,
-        content: contentToStore,
-        source_id: scope.sourceId,
-        request_id: requestId,
-        content_origin: contentOrigin,
-        wait_ms: typeof body.wait_ms === 'number' ? body.wait_ms : 30_000,
-        ...(typeof body.expected_revision === 'string' ? { expected_revision: body.expected_revision } : {}),
-        ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
-      })));
-      const state = typeof result.state === 'string' ? result.state : 'committed';
-      return {
-        status: state === 'committed' ? 200 : 202,
-        body: {
-          ok: true,
-          api_version: INTERNAL_API_VERSION,
-          kind: 'document',
-          write_status: classifyWriteStatus(state),
-          ...result,
-          source_id: result.source_id ?? scope.sourceId,
-          request_id: result.request_id ?? requestId,
-          client_request_id: result.client_request_id ?? requestId,
-          untrusted_external: untrustedExternal,
-          ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
-        },
-      };
-    } catch (err) {
-      if (err instanceof OperationError && err.code === 'write_pending' && err.writeRequest) {
-        return {
-          status: 202,
-          body: {
-            ok: true,
-            api_version: INTERNAL_API_VERSION,
-            kind: 'document',
-            write_status: 'pending',
-            state: err.writeRequest.state ?? 'queued',
-            slug,
-            source_id: scope.sourceId,
-            request_id: err.writeRequest.request_id ?? requestId,
-            client_request_id: requestId,
-            write_request: err.writeRequest,
-            ...(screened.redacted ? { secrets_redacted: screened.redacted } : {}),
-          },
-        };
-      }
-      throw err;
-    }
+    return handleDocumentWrite(deps, scope, body, requestId, contentOrigin, untrustedExternal);
   }
 
   // kind === 'fact'
@@ -550,6 +578,24 @@ export async function handleMemoryWrite(
   });
 
   if (!recDecision.alreadyCommitted && recDecision.action === 'NOOP' && recDecision.matchedFactId) {
+    if (
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId) &&
+      /^\d+$/.test(recDecision.matchedFactId)
+    ) {
+      await deps.engine.executeRaw(
+        `INSERT INTO internal_noop_receipts (source_id, request_id, scope_tag, fact_id, entity_slug, visibility)
+         VALUES ($1, $2::uuid, $3, $4, $5, $6)
+         ON CONFLICT (source_id, request_id) DO NOTHING`,
+        [
+          scope.sourceId,
+          requestId,
+          scope.scopeTag,
+          Number(recDecision.matchedFactId),
+          recDecision.entitySlug ?? entity ?? null,
+          visibility,
+        ],
+      );
+    }
     const edges = await recordTemporalEdges(deps.engine, scope, body.temporal_edges, {
       factId: recDecision.matchedFactId,
       defaultProvenance: screened.fields.provenance,
@@ -744,6 +790,7 @@ export async function handleWriteCheck(
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
+  await ensureInternalCognitiveSchema(deps.engine);
   const requestId = nonEmptyString(body.request_id);
   if (!requestId) {
     throw opError('invalid_params', 'request_id is required.', 'Pass the request_id UUID from the original write.');
@@ -759,6 +806,45 @@ export async function handleWriteCheck(
     })));
   } catch (err) {
     if (err instanceof OperationError && (err.code === 'not_found' || err.canonicalCode === 'not_found')) {
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+        const noopRows = await deps.engine.executeRaw<{
+          fact_id: number | string;
+          entity_slug: string | null;
+          visibility: string;
+          scope_tag: string;
+        }>(
+          `SELECT fact_id, entity_slug, visibility, scope_tag
+             FROM internal_noop_receipts
+            WHERE source_id = $1 AND request_id = $2::uuid
+            LIMIT 1`,
+          [scope.sourceId, requestId],
+        ).catch(() => []);
+        const noopRow = noopRows[0];
+        if (noopRow && scopeTagEquals(noopRow.scope_tag, scope)) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              api_version: INTERNAL_API_VERSION,
+              found: true,
+              write_status: 'committed',
+              state: 'committed',
+              operation: 'remember',
+              request_id: requestId,
+              client_request_id: requestId,
+              source_id: scope.sourceId,
+              reconcile_action: 'NOOP',
+              outcome: {
+                id: Number(noopRow.fact_id),
+                entity_slug: noopRow.entity_slug ?? null,
+                status: 'duplicate',
+                visibility: noopRow.visibility,
+                reconcile_action: 'NOOP',
+              },
+            },
+          };
+        }
+      }
       return {
         status: 200,
         body: {
@@ -848,6 +934,123 @@ interface FactOwnershipRow {
   expired_at: string | Date | null;
 }
 
+async function withdrawPageBySlug(
+  deps: InternalHandlerDeps,
+  scope: NormalizedScope,
+  rawSlug: string,
+  requestId: string,
+  reason: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  assertSlugNamespaceReadable(scope, rawSlug);
+  const rows = await deps.engine.executeRaw<{
+    slug: string;
+    frontmatter: unknown;
+    page_readers: unknown;
+    withdrawn_at: unknown;
+  }>(
+    `SELECT p.slug, p.frontmatter, p.page_readers, wp.withdrawn_at
+       FROM pages p
+       LEFT JOIN internal_withdrawn_pages wp ON wp.source_id = p.source_id AND wp.slug = p.slug
+      WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL
+      LIMIT 1`,
+    [scope.sourceId, rawSlug],
+  );
+  if (rows.length === 0) {
+    throw opError(
+      'not_found',
+      `Page "${rawSlug}" not found in source "${scope.sourceId}".`,
+      'Verify slug and source_id before withdrawing.',
+    );
+  }
+  const row = rows[0]!;
+  const fm = parseJsonObject(row.frontmatter);
+  const readers = Array.isArray(row.page_readers)
+    ? row.page_readers.filter((v): v is string => typeof v === 'string')
+    : null;
+  if (readers && readers.length > 0 && scope.visibility === 'world') {
+    throw opError(
+      'scope_denied',
+      `Page "${rawSlug}" is private and cannot be withdrawn under "${scope.domain}".`,
+      'Withdraw only pages owned by the declared subject, domain, and visibility.',
+    );
+  }
+  const fmVis = fm && typeof fm.visibility === 'string' && fm.visibility.trim()
+    ? fm.visibility.trim().toLowerCase()
+    : undefined;
+  const effectiveVis = fmVis ?? (isRestrictedPrivateSlug(rawSlug) ? 'private' : 'world');
+  assertWriteBoundary(scope, { slug: rawSlug, visibility: effectiveVis });
+  if (!pageVisibleInScope(
+    scope,
+    { source_id: scope.sourceId, slug: rawSlug, visibility: effectiveVis, frontmatter: fm },
+    { strictDomainOnly: true },
+  )) {
+    throw opError(
+      'scope_denied',
+      `Page "${rawSlug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`,
+      'Withdraw only pages owned by the declared subject, domain, and visibility.',
+    );
+  }
+
+  if (row.withdrawn_at !== null && row.withdrawn_at !== undefined) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        api_version: INTERNAL_API_VERSION,
+        slug: rawSlug,
+        source_id: scope.sourceId,
+        domain: scope.domain,
+        state: 'committed',
+        expired: true,
+        already_absent: true,
+        request_id: requestId,
+        reason,
+        affected_derived: { facts: [], consolidation_segments: [], mental_models: [], temporal_edges: [] },
+        confirmation: 'INTERNAL_FORGET_COMMITTED',
+      },
+    };
+  }
+
+  await deps.engine.executeRaw(
+    `INSERT INTO internal_withdrawn_pages (source_id, slug, scope_tag, withdrawn_at, request_id, reason)
+     VALUES ($1, $2, $3, now(), $4, $5)
+     ON CONFLICT (source_id, slug) DO NOTHING`,
+    [scope.sourceId, rawSlug, scope.scopeTag, requestId, reason],
+  );
+  const ctx = buildInternalContext(deps, scope);
+  const forgetOp = requireOp('forget');
+  const affected = await cascadeWithdrawDerived(
+    deps.engine,
+    scope,
+    { slug: rawSlug, requestId, reason },
+    async (derivedFactId) => {
+      await withEngineScope(deps.engine, () => forgetOp.handler(ctx, {
+        fact_id: derivedFactId,
+        request_id: randomUUID(),
+        reason: `cascade:${reason}`,
+        semantic_review: false,
+      }));
+    },
+  );
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      api_version: INTERNAL_API_VERSION,
+      slug: rawSlug,
+      source_id: scope.sourceId,
+      domain: scope.domain,
+      state: 'committed',
+      expired: true,
+      already_absent: false,
+      request_id: requestId,
+      reason,
+      affected_derived: affected,
+      confirmation: 'INTERNAL_FORGET_COMMITTED',
+    },
+  };
+}
+
 export async function handleMemoryWithdraw(
   deps: InternalHandlerDeps,
   body: Record<string, unknown>,
@@ -863,25 +1066,7 @@ export async function handleMemoryWithdraw(
 
   // Document/page cascade withdrawal path when `slug` is passed without `fact_id`.
   if (!rawId && rawSlug) {
-    await assertDbPageReadable(deps, scope, rawSlug);
-    const affected = await cascadeWithdrawDerived(deps.engine, scope, { slug: rawSlug, requestId, reason });
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        api_version: INTERNAL_API_VERSION,
-        slug: rawSlug,
-        source_id: scope.sourceId,
-        domain: scope.domain,
-        state: 'committed',
-        expired: true,
-        already_absent: false,
-        request_id: requestId,
-        reason,
-        affected_derived: affected,
-        confirmation: 'INTERNAL_FORGET_COMMITTED',
-      },
-    };
+    return withdrawPageBySlug(deps, scope, rawSlug, requestId, reason);
   }
 
   const numericId = Number(rawId);
@@ -1370,13 +1555,30 @@ function assertSlugNamespaceReadable(scope: NormalizedScope, slug: string): void
   }
 }
 
-async function assertDbPageReadable(deps: InternalHandlerDeps, scope: NormalizedScope, slug: string): Promise<void> {
+async function assertDbPageReadable(
+  deps: InternalHandlerDeps,
+  scope: NormalizedScope,
+  slug: string,
+  opts: { includeWithdrawn?: boolean; knownAsOf?: Date | null } = {},
+): Promise<void> {
   assertSlugNamespaceReadable(scope, slug);
   const visMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, [slug]);
   const meta = visMap.get(slug);
   if (!meta) return; // let underlying op produce canonical not_found
-  if (!pageRowVisibleInScope(scope, slug, scope.sourceId, {}, visMap)) {
+  // Verify scope visibility BEFORE withdrawal status to avoid cross-scope existence probing.
+  const worldBlockedByReaders = Boolean(meta.pageReaders && meta.pageReaders.length > 0 && scope.visibility === 'world');
+  if (worldBlockedByReaders || !pageVisibleInScope(scope, { source_id: scope.sourceId, slug, frontmatter: meta.frontmatter })) {
     throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+  }
+  if (meta.withdrawn && !opts.includeWithdrawn) {
+    const beforeWithdrawal = Boolean(opts.knownAsOf && meta.withdrawnAt && opts.knownAsOf.getTime() < meta.withdrawnAt.getTime());
+    if (!beforeWithdrawal) {
+      throw opError(
+        'page_not_found',
+        `Page "${slug}" has been withdrawn.`,
+        'Withdrawn documents are excluded from default reads; pass include_deleted or known_as_of before withdrawal to inspect history.',
+      );
+    }
   }
 }
 
@@ -1423,7 +1625,11 @@ export async function handlePagesGet(
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
   const slug = nonEmptyString(body.slug);
   if (!slug) throw opError('invalid_params', 'slug is required.', 'Pass page slug.');
-  await assertDbPageReadable(deps, scope, slug);
+  const knownAsOf = parseOptionalIso(body.known_as_of, 'known_as_of');
+  await assertDbPageReadable(deps, scope, slug, {
+    includeWithdrawn: body.include_deleted === true || body.include_invalidated === true,
+    knownAsOf,
+  });
 
   const ctx = buildInternalContext(deps, scope);
   const getOp = requireOp('get_page');

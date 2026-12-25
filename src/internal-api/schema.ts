@@ -153,6 +153,29 @@ const INTERNAL_COGNITIVE_DDL: readonly string[] = [
     UNIQUE (source_id, scope_tag, scale, window_key, segment_key)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_internal_consolidation_segments_scope ON internal_consolidation_segments (source_id, scope_tag, scale, window_key, status)`,
+
+  `CREATE TABLE IF NOT EXISTS internal_withdrawn_pages (
+    source_id TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    scope_tag TEXT NOT NULL,
+    withdrawn_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    request_id TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'withdrawn',
+    PRIMARY KEY (source_id, slug)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_withdrawn_pages_scope ON internal_withdrawn_pages (source_id, scope_tag)`,
+
+  `CREATE TABLE IF NOT EXISTS internal_noop_receipts (
+    source_id TEXT NOT NULL,
+    request_id UUID NOT NULL,
+    scope_tag TEXT NOT NULL,
+    fact_id BIGINT NOT NULL,
+    entity_slug TEXT,
+    visibility TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, request_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_noop_receipts_scope ON internal_noop_receipts (source_id, scope_tag)`,
 ];
 
 const initialized = new WeakMap<BrainEngine, Promise<void>>();

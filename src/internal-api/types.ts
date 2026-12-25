@@ -100,6 +100,8 @@ export interface InternalServerOptions {
   maxRequestsPerMinute?: number;
   /** Max JSON body bytes (default: 4 MiB). */
   maxBodyBytes?: number;
+  /** Optional trusted server-side directory for active host skills (never accepted from request body). */
+  skillsDir?: string;
   /** Optional logger. */
   log?: (line: string) => void;
 }

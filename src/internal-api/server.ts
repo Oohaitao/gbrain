@@ -505,11 +505,13 @@ export function resolveInternalServerConfig(
   const maxRequestsPerMinute = parsePositiveInt(env.GBRAIN_INTERNAL_MAX_RPM);
   const socketModeRaw = env.GBRAIN_INTERNAL_SOCKET_MODE?.trim();
   const socketMode = socketModeRaw && /^[0-7]{3,4}$/.test(socketModeRaw) ? Number.parseInt(socketModeRaw, 8) : undefined;
+  const skillsDir = env.GBRAIN_INTERNAL_SKILLS_DIR?.trim() || undefined;
   return {
     ...(socketPath ? { socketPath } : { port, bind }),
     ...(socketMode !== undefined ? { socketMode } : {}),
     ...(maxInflight !== undefined && maxInflight > 0 ? { maxInflight } : {}),
     ...(maxRequestsPerMinute !== undefined && maxRequestsPerMinute > 0 ? { maxRequestsPerMinute } : {}),
+    ...(skillsDir ? { skillsDir } : {}),
     secretMode: resolveSecretMode(env),
   };
 }
@@ -561,7 +563,8 @@ export async function startInternalApiServer(
     transport = { kind: 'private_tcp', bind: `${bind}:${port}` };
   }
 
-  const deps: InternalHandlerDeps = { engine, config, secretMode, transport, log };
+  const skillsDir = options.skillsDir ?? (process.env.GBRAIN_INTERNAL_SKILLS_DIR?.trim() || undefined);
+  const deps: InternalHandlerDeps = { engine, config, secretMode, transport, skillsDir, log };
   const handler = createInternalApiRequestHandler(deps, {
     maxBodyBytes: options.maxBodyBytes,
     maxInflight: options.maxInflight,

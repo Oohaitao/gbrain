@@ -13,12 +13,13 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import type { GBrainConfig } from '../core/config.ts';
-import { opError } from '../core/ops/contract.ts';
+import { OperationError, opError } from '../core/ops/contract.ts';
 import { loadSkillTriggerIndex } from '../core/skill-trigger-index.ts';
 import { parseSkillFrontmatter } from '../core/skill-frontmatter.ts';
+import { parseKnownAsOf, readPageAtTime } from '../core/belief/page-at-time.ts';
 import { withEngineScope } from '../core/engine-scope.ts';
 import { ensureInternalCognitiveSchema } from './schema.ts';
 import { isRestrictedPrivateSlug, pageVisibleInScope, validateScope } from './scope.ts';
@@ -36,6 +37,105 @@ import {
 } from './types.ts';
 
 const INACTIVE_SKILL_STATUSES = new Set(['disabled', 'deprecated', 'inactive', 'revoked', 'expired', 'archived']);
+const SAFE_SKILL_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+function resolveTrustedSkillsDir(deps: { config: GBrainConfig; skillsDir?: string }): string | undefined {
+  if (deps.skillsDir && deps.skillsDir.trim()) return deps.skillsDir.trim();
+  const configRec = deps.config as unknown as Record<string, unknown>;
+  if (typeof configRec.skillsDir === 'string' && configRec.skillsDir.trim()) return configRec.skillsDir.trim();
+  const envDir = process.env.GBRAIN_INTERNAL_SKILLS_DIR?.trim();
+  return envDir || undefined;
+}
+
+function buildSkillEntryFromDir(
+  skillsDir: string,
+  skillName: string,
+  scope: NormalizedScope,
+  triggersFallback: string[] = [],
+): CompactSkillIndexEntry | null {
+  if (!SAFE_SKILL_NAME_RE.test(skillName) || skillName.includes('..')) return null;
+  const rootAbs = resolve(skillsDir);
+  const absMd = resolve(rootAbs, skillName, 'SKILL.md');
+  if (!absMd.startsWith(rootAbs + sep) || !existsSync(absMd)) return null;
+  let meta: Record<string, unknown> = {};
+  try {
+    const rawMd = readFileSync(absMd, 'utf8');
+    const parsed = parseSkillFrontmatter(rawMd);
+    const rawFlags = parseRawSkillFrontmatterFlags(rawMd);
+    meta = { ...rawFlags, ...(parsed ? (parsed as unknown as Record<string, unknown>) : {}) };
+  } catch {
+    return null;
+  }
+  if (!isSkillMetaActiveAndVisible(meta, scope)) return null;
+  const triggers = [...new Set([...parseStringArr(meta.triggers), ...triggersFallback])].slice(0, 8);
+  const entry: CompactSkillIndexEntry = {
+    id: `skill:${skillName}`,
+    name: skillName,
+    version: String(meta.version ?? '1'),
+    status: 'active',
+    triggers,
+    dependencies: parseStringArr(meta.requires ?? meta.dependencies).slice(0, 8),
+    summary: truncateLine(String(meta.description ?? triggers[0] ?? skillName), 120),
+    estimated_tokens: 0,
+    source: 'host_skill_dir',
+    score: 0.1,
+  };
+  entry.estimated_tokens = estimateTokens(entry);
+  return entry;
+}
+
+/**
+ * Exact-name lookup for an active skill without any `LIMIT 20` truncation.
+ * Only inspects DB `shared_skill_heads` and the trusted server-side `skillsDir`.
+ */
+export async function findActiveSkillByName(
+  engine: BrainEngine,
+  config: GBrainConfig,
+  scope: NormalizedScope,
+  skillName: string,
+  trustedSkillsDir?: string,
+): Promise<CompactSkillIndexEntry | null> {
+  const cleanName = skillName.trim();
+  if (!cleanName || !SAFE_SKILL_NAME_RE.test(cleanName) || cleanName.includes('..')) return null;
+
+  try {
+    const rows = await engine.executeRaw<Record<string, unknown>>(
+      `SELECT pack_id, name, revision, metadata, deleted, updated_at
+         FROM shared_skill_heads
+        WHERE source_id = $1 AND name = $2 AND deleted = false
+        LIMIT 1`,
+      [scope.sourceId, cleanName],
+    );
+    const r = rows[0];
+    if (r && r.deleted !== true) {
+      const meta = parseJsonObj(r.metadata);
+      if (!isSkillMetaActiveAndVisible(meta, scope)) return null;
+      const triggers = parseStringArr(meta.triggers);
+      const entry: CompactSkillIndexEntry = {
+        id: `skill:${cleanName}`,
+        name: cleanName,
+        version: String(meta.version ?? r.revision ?? '1'),
+        status: 'active',
+        triggers: triggers.slice(0, 8),
+        dependencies: parseStringArr(meta.requirements ?? meta.dependencies).slice(0, 8),
+        summary: truncateLine(String(meta.description ?? meta.summary ?? cleanName), 120),
+        estimated_tokens: 0,
+        source: 'shared_skill_heads',
+        score: 1.0,
+      };
+      entry.estimated_tokens = estimateTokens(entry);
+      return entry;
+    }
+  } catch {
+    // Table may not exist on minimal brains.
+  }
+
+  const effectiveDir = resolveTrustedSkillsDir({ config, skillsDir: trustedSkillsDir });
+  if (effectiveDir && existsSync(effectiveDir)) {
+    return buildSkillEntryFromDir(effectiveDir, cleanName, scope);
+  }
+  return null;
+}
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
@@ -229,7 +329,7 @@ export async function findMatchingActiveSkills(
 }
 
 export async function handleMemoryIndex(
-  deps: { engine: BrainEngine; config: GBrainConfig },
+  deps: { engine: BrainEngine; config: GBrainConfig; skillsDir?: string },
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
@@ -268,22 +368,31 @@ export async function handleMemoryIndex(
   });
 
   // Score facts against cleaned semanticQuery (time words stripped).
+  // Counterexample & authority pins apply ONLY when a candidate meets minimum relevance
+  // so completely unrelated counterexamples never crowd out relevant items under tight budgets.
+  const qLower = semanticQuery.toLowerCase();
   const scoredFacts = scopedFacts.map(f => {
     const matchText = `${f.trigger_cue ?? ''} ${f.fact} ${f.entity_slug ?? ''}`;
     const lexical = semanticQuery ? tokenOverlapScore(semanticQuery, matchText) : 0.2;
+    const directHit = Boolean(qLower && matchText.toLowerCase().includes(qLower));
+    const isRelevant = !semanticQuery || lexical >= 0.08 || directHit;
     const strengthBoost = f.evidence_strength === 'independent' || f.evidence_strength === 'strong' ? 0.15 : 0;
-    const counterBoost = f.is_counterexample ? 0.35 : 0;
-    const authBoost = f.authority_tier === 'whitelist_non_decaying' ? 0.3 : 0;
-    const total = lexical + strengthBoost + counterBoost + authBoost;
-    return { fact: f, lexical, score: Math.round(total * 1000) / 1000 };
+    const counterBoost = f.is_counterexample && isRelevant ? 0.35 : 0;
+    const authBoost = f.authority_tier === 'whitelist_non_decaying' && isRelevant ? 0.3 : 0;
+    const total = lexical + (directHit ? 0.15 : 0) + strengthBoost + counterBoost + authBoost;
+    return { fact: f, lexical, isRelevant, score: Math.round(total * 1000) / 1000 };
   });
 
-  scoredFacts.sort((a, b) =>
-    Number(b.fact.is_counterexample) - Number(a.fact.is_counterexample) ||
-    Number(b.fact.authority_tier === 'whitelist_non_decaying') - Number(a.fact.authority_tier === 'whitelist_non_decaying') ||
-    b.score - a.score ||
-    Date.parse(b.fact.ingested_at) - Date.parse(a.fact.ingested_at),
-  );
+  scoredFacts.sort((a, b) => {
+    const aPinCounter = a.fact.is_counterexample && a.isRelevant ? 1 : 0;
+    const bPinCounter = b.fact.is_counterexample && b.isRelevant ? 1 : 0;
+    const aPinAuth = a.fact.authority_tier === 'whitelist_non_decaying' && a.isRelevant ? 1 : 0;
+    const bPinAuth = b.fact.authority_tier === 'whitelist_non_decaying' && b.isRelevant ? 1 : 0;
+    return (bPinCounter - aPinCounter) ||
+      (bPinAuth - aPinAuth) ||
+      (b.score - a.score) ||
+      (Date.parse(b.fact.ingested_at) - Date.parse(a.fact.ingested_at));
+  });
 
   const slicedFacts = temporalWindow?.mode === 'recent_count' && temporalWindow.recent_count
     ? scoredFacts.slice(0, temporalWindow.recent_count)
@@ -333,10 +442,12 @@ export async function handleMemoryIndex(
   });
 
   // Pack active same-window skills first within a bounded sub-budget (max 25% or 250 tokens).
+  // ONLY uses trusted server-side skillsDir (never accepts body.skills_dir from callers).
+  const trustedSkillsDir = resolveTrustedSkillsDir(deps);
   const matchedSkills = includeSkills
     ? await findMatchingActiveSkills(deps.engine, deps.config, scope, semanticQuery || rawQuery, {
         limit: Number(body.skill_limit) || 5,
-        skillsDir: nonEmptyString(body.skills_dir),
+        skillsDir: trustedSkillsDir,
       })
     : [];
   const skillCap = Math.min(250, Math.floor(budgetTokens * 0.25));
@@ -383,8 +494,196 @@ export async function handleMemoryIndex(
   };
 }
 
-export async function handleMemoryExpand(
+async function expandPageItem(
   deps: { engine: BrainEngine; config: GBrainConfig },
+  scope: NormalizedScope,
+  slug: string,
+  level: 'L1' | 'L2',
+  opts: { asOf: Date | null; knownAsOf: Date | null; includeInvalidated: boolean },
+): Promise<Record<string, unknown> | null> {
+  if (scope.domain === 'shared_knowledge' && isRestrictedPrivateSlug(slug)) return null;
+  const pRows = await deps.engine.executeRaw<Record<string, unknown>>(
+    `SELECT p.slug, p.title, p.type, p.frontmatter, p.compiled_truth, p.timeline,
+            p.created_at, p.updated_at, p.page_readers, wp.withdrawn_at
+       FROM pages p
+       LEFT JOIN internal_withdrawn_pages wp ON wp.source_id = p.source_id AND wp.slug = p.slug
+      WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL
+      LIMIT 1`,
+    [scope.sourceId, slug],
+  );
+  if (pRows.length === 0) return null;
+  const pr = pRows[0]!;
+  const readers = Array.isArray(pr.page_readers) ? pr.page_readers : null;
+  if (readers && readers.length > 0 && scope.visibility === 'world') return null;
+
+  const withdrawnAt = pr.withdrawn_at ? new Date(String(pr.withdrawn_at)) : null;
+  if (withdrawnAt && !opts.includeInvalidated) {
+    const beforeWithdrawal = Boolean(opts.knownAsOf && opts.knownAsOf.getTime() < withdrawnAt.getTime());
+    if (!beforeWithdrawal) return null;
+  }
+
+  let title: unknown = pr.title ?? slug;
+  let pageType: unknown = pr.type ?? 'note';
+  let fm = parseJsonObj(pr.frontmatter);
+  let fullBody = `${String(pr.compiled_truth ?? '')}\n${String(pr.timeline ?? '')}`.trim();
+  let createdAt: unknown = pr.created_at;
+  let updatedAt: unknown = pr.updated_at;
+
+  if (opts.knownAsOf) {
+    // Strictly read historical snapshot via readPageAtTime — NEVER leak latest compiled_truth!
+    let pageAtTime;
+    try {
+      pageAtTime = await readPageAtTime(deps.engine, {
+        sourceId: scope.sourceId,
+        slug,
+        at: parseKnownAsOf(opts.knownAsOf.toISOString()),
+        history: false,
+        withBodies: true,
+      });
+    } catch (err) {
+      if (err instanceof OperationError && (err.code === 'invalid_params' || err.code === 'clock_mismatch')) {
+        throw err;
+      }
+      return null;
+    }
+    const current = pageAtTime.current;
+    if (!current || current.deleted || !current.page) return null;
+    const histFm = current.page.frontmatter ?? {};
+    if (!pageVisibleInScope(scope, {
+      source_id: scope.sourceId,
+      slug,
+      visibility: current.event.visibility,
+      frontmatter: histFm,
+    })) {
+      return null;
+    }
+    title = current.page.title ?? slug;
+    pageType = current.page.type ?? 'note';
+    fm = histFm;
+    fullBody = `${current.page.compiled_truth ?? ''}\n${current.page.timeline ?? ''}`.trim();
+    createdAt = current.event.recorded_at;
+    updatedAt = current.event.recorded_at;
+  } else if (!pageVisibleInScope(scope, { source_id: scope.sourceId, slug, frontmatter: fm })) {
+    return null;
+  }
+
+  const edges = await loadScopedTemporalEdges(deps.engine, scope, {
+    asOf: opts.asOf, knownAsOf: opts.knownAsOf, includeInvalidated: opts.includeInvalidated, ref: slug, limit: 20,
+  });
+  const entry: Record<string, unknown> = {
+    id: `page:${slug}`,
+    kind: 'page',
+    level,
+    anchor: {
+      slug,
+      title,
+      type: pageType,
+      summary: truncateLine(fullBody, 200),
+      created_at: createdAt,
+      updated_at: updatedAt,
+    },
+    causal_chain: { temporal_edges: edges },
+  };
+  if (level === 'L2') {
+    entry.full_content = fullBody;
+    entry.frontmatter = fm;
+  }
+  return entry;
+}
+
+async function expandModelItem(
+  engine: BrainEngine,
+  scope: NormalizedScope,
+  key: string,
+  level: 'L1' | 'L2',
+  knownAsOf: Date | null,
+): Promise<Record<string, unknown> | null> {
+  const mRows = /^[0-9a-f-]{36}$/i.test(key)
+    ? await engine.executeRaw<Record<string, unknown>>(
+        `SELECT * FROM internal_mental_models WHERE source_id = $1 AND scope_tag = $2 AND id = $3::uuid LIMIT 1`,
+        [scope.sourceId, scope.scopeTag, key],
+      )
+    : await engine.executeRaw<Record<string, unknown>>(
+        `SELECT * FROM internal_mental_models WHERE source_id = $1 AND scope_tag = $2 AND topic = $3 LIMIT 1`,
+        [scope.sourceId, scope.scopeTag, key],
+      );
+  if (mRows.length === 0) return null;
+  const m = mRows[0]!;
+  const parseArr = (raw: unknown) =>
+    typeof raw === 'string' ? (() => { try { return JSON.parse(raw); } catch { return []; } })() : (raw ?? []);
+
+  if (knownAsOf) {
+    // Strictly load the version recorded at or before known_as_of — NEVER leak future versions!
+    const vRows = await engine.executeRaw<Record<string, unknown>>(
+      `SELECT version, prior_view, current_view, causal_links, supporting_refs,
+              counterexample_refs, validity_boundary, invalidation_conditions, trigger_event, recorded_at
+         FROM internal_mental_model_versions
+        WHERE model_id = $1::uuid AND source_id = $2 AND scope_tag = $3
+          AND recorded_at <= $4::timestamptz
+        ORDER BY version DESC
+        LIMIT 1`,
+      [m.id, scope.sourceId, scope.scopeTag, knownAsOf.toISOString()],
+    );
+    if (vRows.length === 0) return null;
+    const v = vRows[0]!;
+    const entry: Record<string, unknown> = {
+      id: `model:${String(m.id)}`,
+      kind: 'mental_model',
+      level,
+      topic: m.topic,
+      prior_view: v.prior_view,
+      current_view: v.current_view,
+      causal_links: parseArr(v.causal_links),
+      counterexample_refs: parseArr(v.counterexample_refs),
+      stale: false,
+      version: Number(v.version ?? 1),
+      recorded_at: v.recorded_at,
+    };
+    if (level === 'L2') {
+      entry.supporting_refs = parseArr(v.supporting_refs);
+      entry.validity_boundary = v.validity_boundary;
+      entry.invalidation_conditions = parseArr(v.invalidation_conditions);
+      entry.versions = await engine.executeRaw(
+        `SELECT version, prior_view, current_view, trigger_event, recorded_at
+           FROM internal_mental_model_versions
+          WHERE model_id = $1::uuid AND source_id = $2 AND scope_tag = $3
+            AND recorded_at <= $4::timestamptz
+          ORDER BY version DESC LIMIT 20`,
+        [m.id, scope.sourceId, scope.scopeTag, knownAsOf.toISOString()],
+      );
+    }
+    return entry;
+  }
+
+  const entry: Record<string, unknown> = {
+    id: `model:${String(m.id)}`,
+    kind: 'mental_model',
+    level,
+    topic: m.topic,
+    prior_view: m.prior_view,
+    current_view: m.current_view,
+    causal_links: parseArr(m.causal_links),
+    counterexample_refs: parseArr(m.counterexample_refs),
+    stale: m.stale === true,
+    version: Number(m.version ?? 1),
+  };
+  if (level === 'L2') {
+    entry.supporting_refs = parseArr(m.supporting_refs);
+    entry.validity_boundary = m.validity_boundary;
+    entry.invalidation_conditions = parseArr(m.invalidation_conditions);
+    entry.versions = await engine.executeRaw(
+      `SELECT version, prior_view, current_view, trigger_event, recorded_at
+         FROM internal_mental_model_versions
+        WHERE model_id = $1::uuid AND source_id = $2 AND scope_tag = $3
+        ORDER BY version DESC LIMIT 20`,
+      [m.id, scope.sourceId, scope.scopeTag],
+    );
+  }
+  return entry;
+}
+
+export async function handleMemoryExpand(
+  deps: { engine: BrainEngine; config: GBrainConfig; skillsDir?: string },
   body: Record<string, unknown>,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
@@ -475,93 +774,22 @@ export async function handleMemoryExpand(
     }
 
     if (rawId.startsWith('page:')) {
-      const slug = rawId.slice(5);
-      if (scope.domain === 'shared_knowledge' && isRestrictedPrivateSlug(slug)) { deniedCount++; continue; }
-      const pRows = await deps.engine.executeRaw<Record<string, unknown>>(
-        `SELECT slug, title, type, frontmatter, compiled_truth, timeline, created_at, updated_at, page_readers
-           FROM pages
-          WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL
-          LIMIT 1`,
-        [scope.sourceId, slug],
-      );
-      if (pRows.length === 0) { deniedCount++; continue; }
-      const pr = pRows[0]!;
-      const fm = parseJsonObj(pr.frontmatter);
-      if (knownAsOf && pr.created_at && Date.parse(String(pr.created_at)) > knownAsOf.getTime()) { deniedCount++; continue; }
-      const readers = Array.isArray(pr.page_readers) ? pr.page_readers : null;
-      if (readers && readers.length > 0 && scope.visibility === 'world') { deniedCount++; continue; }
-      if (!pageVisibleInScope(scope, { source_id: scope.sourceId, slug, frontmatter: fm })) { deniedCount++; continue; }
-      const fullBody = `${String(pr.compiled_truth ?? '')}\n${String(pr.timeline ?? '')}`.trim();
-      const edges = await loadScopedTemporalEdges(deps.engine, scope, {
-        asOf, knownAsOf, includeInvalidated, ref: slug, limit: 20,
-      });
-      const entry: Record<string, unknown> = {
-        id: `page:${slug}`,
-        kind: 'page',
-        level,
-        anchor: {
-          slug,
-          title: pr.title ?? slug,
-          type: pr.type ?? 'note',
-          summary: truncateLine(fullBody, 200),
-          created_at: pr.created_at,
-          updated_at: pr.updated_at,
-        },
-        causal_chain: { temporal_edges: edges },
-      };
-      if (level === 'L2') {
-        entry.full_content = fullBody;
-        entry.frontmatter = fm;
-      }
+      const entry = await expandPageItem(deps, scope, rawId.slice(5), level, { asOf, knownAsOf, includeInvalidated });
+      if (!entry) { deniedCount++; continue; }
       items.push(entry);
       continue;
     }
 
     if (rawId.startsWith('model:')) {
-      const key = rawId.slice(6);
-      const mRows = /^[0-9a-f-]{36}$/i.test(key)
-        ? await deps.engine.executeRaw<Record<string, unknown>>(
-            `SELECT * FROM internal_mental_models WHERE source_id = $1 AND scope_tag = $2 AND id = $3::uuid LIMIT 1`,
-            [scope.sourceId, scope.scopeTag, key],
-          )
-        : await deps.engine.executeRaw<Record<string, unknown>>(
-            `SELECT * FROM internal_mental_models WHERE source_id = $1 AND scope_tag = $2 AND topic = $3 LIMIT 1`,
-            [scope.sourceId, scope.scopeTag, key],
-          );
-      if (mRows.length === 0) { deniedCount++; continue; }
-      const m = mRows[0]!;
-      const entry: Record<string, unknown> = {
-        id: `model:${String(m.id)}`,
-        kind: 'mental_model',
-        level,
-        topic: m.topic,
-        prior_view: m.prior_view,
-        current_view: m.current_view,
-        causal_links: typeof m.causal_links === 'string' ? (() => { try { return JSON.parse(m.causal_links as string); } catch { return []; } })() : (m.causal_links ?? []),
-        counterexample_refs: typeof m.counterexample_refs === 'string' ? (() => { try { return JSON.parse(m.counterexample_refs as string); } catch { return []; } })() : (m.counterexample_refs ?? []),
-        stale: m.stale === true,
-        version: Number(m.version ?? 1),
-      };
-      if (level === 'L2') {
-        entry.supporting_refs = m.supporting_refs;
-        entry.validity_boundary = m.validity_boundary;
-        entry.invalidation_conditions = m.invalidation_conditions;
-        entry.versions = await deps.engine.executeRaw(
-          `SELECT version, prior_view, current_view, trigger_event, recorded_at
-             FROM internal_mental_model_versions
-            WHERE model_id = $1::uuid AND source_id = $2 AND scope_tag = $3
-            ORDER BY version DESC LIMIT 20`,
-          [m.id, scope.sourceId, scope.scopeTag],
-        );
-      }
+      const entry = await expandModelItem(deps.engine, scope, rawId.slice(6), level, knownAsOf);
+      if (!entry) { deniedCount++; continue; }
       items.push(entry);
       continue;
     }
 
     if (rawId.startsWith('skill:')) {
       const skillName = rawId.slice(6);
-      const active = await findMatchingActiveSkills(deps.engine, deps.config, scope, '', { limit: 20, skillsDir: nonEmptyString(body.skills_dir) });
-      const hit = active.find(s => s.name === skillName);
+      const hit = await findActiveSkillByName(deps.engine, deps.config, scope, skillName, resolveTrustedSkillsDir(deps));
       if (!hit) { deniedCount++; continue; }
       const entry: Record<string, unknown> = { ...hit, level };
       if (level === 'L2' && hit.source === 'shared_skill_heads') {

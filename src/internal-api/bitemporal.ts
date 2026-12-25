@@ -9,7 +9,7 @@
 
 import type { BrainEngine } from '../core/engine.ts';
 import { opError } from '../core/ops/contract.ts';
-import { factVisibleInScope } from './scope.ts';
+import { factVisibleInScope, scopeTagEquals } from './scope.ts';
 import type {
   AuthorityCategory,
   AuthorityTier,
@@ -128,6 +128,7 @@ interface JoinedFactRow {
   meta_ingested_at: unknown;
   meta_valid_from: unknown;
   meta_invalid_at: unknown;
+  meta_invalidated_by: string | null;
   meta_json: unknown;
 }
 
@@ -148,7 +149,7 @@ export async function loadScopedFactsBiTemporal(
     `SELECT f.id, f.source_id, f.entity_slug, f.fact, f.kind, f.visibility,
             f.source, f.source_session, f.source_markdown_slug, f.confidence,
             f.valid_from, f.valid_until, f.expired_at, f.superseded_by,
-            sup.created_at AS superseded_at,
+            COALESCE(sup_meta.ingested_at, sup.created_at) AS superseded_at,
             f.created_at,
             m.scope_tag AS meta_scope_tag,
             m.trigger_cue AS meta_trigger_cue,
@@ -164,10 +165,12 @@ export async function loadScopedFactsBiTemporal(
             m.ingested_at AS meta_ingested_at,
             m.valid_from AS meta_valid_from,
             m.invalid_at AS meta_invalid_at,
+            m.invalidated_by AS meta_invalidated_by,
             m.meta_json AS meta_json
        FROM facts f
        LEFT JOIN internal_memory_meta m ON m.source_id = f.source_id AND m.fact_id = f.id
        LEFT JOIN facts sup ON sup.id = f.superseded_by
+       LEFT JOIN internal_memory_meta sup_meta ON sup_meta.source_id = f.source_id AND sup_meta.fact_id = f.superseded_by
       WHERE f.source_id = $1
         AND ($2::text IS NULL OR f.entity_slug = $2::text)
         AND ($3::boolean = true OR f.visibility = 'world')
@@ -187,8 +190,7 @@ export async function loadScopedFactsBiTemporal(
   for (const row of rows) {
     // 1. Strict 5D scope guard
     if (!factVisibleInScope(scope, row)) continue;
-    if (row.meta_scope_tag && row.meta_scope_tag !== scope.scopeTag) {
-      // Allow read only if caller explicitly widened allowed_domains to include the tag's domain?
+    if (!scopeTagEquals(row.meta_scope_tag, scope)) {
       // Never cross subjects/accounts: strict match required when meta_scope_tag is stamped.
       continue;
     }
@@ -212,12 +214,17 @@ export async function loadScopedFactsBiTemporal(
 
     if (opts.knownAsOf) {
       const kMs = opts.knownAsOf.getTime();
-      // If supersession happened AFTER known_as_of, the fact was still active at known_as_of!
-      if (supersededAt && supersededAt.getTime() > kMs) {
+      // If supersession was recorded AFTER known_as_of (even if backdated invalid_at <= known_as_of),
+      // the fact was still active in the agent's knowledge at known_as_of!
+      if (rawSupersededBy !== null && supersededAt && supersededAt.getTime() > kMs) {
         effectiveSupersededBy = null;
-        if (effectiveMetaInvalidAt && effectiveMetaInvalidAt.getTime() > kMs) effectiveMetaInvalidAt = null;
-        if (effectiveExpiredAt && effectiveExpiredAt.getTime() > kMs) effectiveExpiredAt = null;
-        if (effectiveValidUntil && effectiveValidUntil.getTime() >= kMs) effectiveValidUntil = null;
+        effectiveExpiredAt = null;
+        effectiveValidUntil = null;
+        if (!row.meta_invalidated_by || row.meta_invalidated_by.startsWith('superseded_by:')) {
+          effectiveMetaInvalidAt = null;
+        } else if (effectiveMetaInvalidAt && effectiveMetaInvalidAt.getTime() > kMs) {
+          effectiveMetaInvalidAt = null;
+        }
       } else {
         if (effectiveMetaInvalidAt && effectiveMetaInvalidAt.getTime() > kMs) effectiveMetaInvalidAt = null;
         if (effectiveExpiredAt && effectiveExpiredAt.getTime() > kMs) effectiveExpiredAt = null;
@@ -311,12 +318,14 @@ export async function loadScopedTemporalEdges(
 ): Promise<ProjectedTemporalEdge[]> {
   const limit = Math.min(Math.max(1, opts.limit ?? 100), 500);
   const rows = await engine.executeRaw<Record<string, unknown>>(
-    `SELECT id, from_ref, to_ref, edge_type, summary, provenance, fact_id,
-            valid_from, invalid_at, ingested_at, superseded_by
-       FROM internal_temporal_edges
-      WHERE source_id = $1 AND scope_tag = $2
-        AND ($3::text IS NULL OR from_ref = $3::text OR to_ref = $3::text)
-      ORDER BY ingested_at DESC
+    `SELECT e.id, e.from_ref, e.to_ref, e.edge_type, e.summary, e.provenance, e.fact_id,
+            e.valid_from, e.invalid_at, e.ingested_at, e.superseded_by,
+            sup.ingested_at AS superseded_ingested_at
+       FROM internal_temporal_edges e
+       LEFT JOIN internal_temporal_edges sup ON sup.id = e.superseded_by
+      WHERE e.source_id = $1 AND e.scope_tag = $2
+        AND ($3::text IS NULL OR e.from_ref = $3::text OR e.to_ref = $3::text)
+      ORDER BY e.ingested_at DESC
       LIMIT $4`,
     [scope.sourceId, scope.scopeTag, opts.ref ?? null, limit * 2],
   );
@@ -326,13 +335,17 @@ export async function loadScopedTemporalEdges(
     const validFrom = toDate(r.valid_from) ?? new Date();
     const ingestedAt = toDate(r.ingested_at) ?? validFrom;
     const rawInvalidAt = toDate(r.invalid_at);
+    const supersededIngestedAt = toDate(r.superseded_ingested_at);
     let effectiveInvalidAt = rawInvalidAt;
     let effectiveSupersededBy = typeof r.superseded_by === 'string' ? r.superseded_by : null;
 
     if (opts.knownAsOf) {
       const kMs = opts.knownAsOf.getTime();
       if (ingestedAt.getTime() > kMs) continue;
-      if (effectiveInvalidAt && effectiveInvalidAt.getTime() > kMs) {
+      if (supersededIngestedAt && supersededIngestedAt.getTime() > kMs) {
+        effectiveInvalidAt = null;
+        effectiveSupersededBy = null;
+      } else if (effectiveInvalidAt && effectiveInvalidAt.getTime() > kMs) {
         effectiveInvalidAt = null;
         effectiveSupersededBy = null;
       }

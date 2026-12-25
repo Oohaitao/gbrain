@@ -12,7 +12,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { opError } from '../core/ops/contract.ts';
 import { cosineSimilarity } from '../core/facts/classify.ts';
 import { prepareFactEmbedding } from '../core/facts/single-prepare.ts';
-import { factVisibleInScope } from './scope.ts';
+import { factVisibleInScope, scopeTagEquals } from './scope.ts';
 import {
   AUTHORITY_CATEGORIES,
   type AuthorityCategory,
@@ -90,6 +90,50 @@ export function assertThreeElementAdmission(body: Record<string, unknown>): void
       { reason: 'three_element_admission_failed' },
     );
   }
+}
+
+const BUSINESS_JSON_KEYS = new Set([
+  'text', 'summary', 'lesson', 'future_rule', 'pattern', 'finding', 'content',
+  'claim', 'conclusion', 'insight', 'note', 'reflection', 'body', 'message',
+  'description', 'rule', 'hypothesis', 'thesis', 'rationale', 'observation', 'takeaway',
+]);
+const NESTED_JSON_WRAPPER_KEYS = new Set(['data', 'payload', 'result', 'entry', 'detail']);
+
+function collectBusinessStrings(obj: Record<string, unknown>, out: string[], depth: number): void {
+  for (const [key, val] of Object.entries(obj)) {
+    const k = key.toLowerCase();
+    if (BUSINESS_JSON_KEYS.has(k) && typeof val === 'string' && val.trim().length > 0) {
+      out.push(val.trim());
+    } else if (depth < 2 && NESTED_JSON_WRAPPER_KEYS.has(k) && val && typeof val === 'object' && !Array.isArray(val)) {
+      collectBusinessStrings(val as Record<string, unknown>, out, depth + 1);
+    }
+  }
+}
+
+/**
+ * Extract semantic business text for reconciliation.
+ * For structured JSON payloads (e.g., Alpha-X investment/adaptive memories),
+ * ONLY content fields are extracted while JSON key names and metadata shells
+ * (`account_id`, `memory_epoch`, `evidence_ref`, `pool`, `layer`, etc.) are ignored.
+ */
+export function extractReconcileText(rawText: string): { text: string; isJson: boolean; hasBusinessField: boolean } {
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+    return { text: rawText, isJson: false, hasBusinessField: true };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { text: rawText, isJson: false, hasBusinessField: true };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { text: rawText, isJson: false, hasBusinessField: true };
+  }
+  const parts: string[] = [];
+  collectBusinessStrings(parsed as Record<string, unknown>, parts, 0);
+  const joined = parts.join(' ');
+  return { text: joined, isJson: true, hasBusinessField: joined.length > 0 };
 }
 
 export function normalizeClaimText(text: string): string {
@@ -256,7 +300,7 @@ export async function reconcileFactCandidate(
     }
     const row = rows[0]!;
     const scopeOk = factVisibleInScope(scope, row, { strictDomainOnly: true }) &&
-      (!row.scope_tag || row.scope_tag === scope.scopeTag);
+      scopeTagEquals(row.scope_tag, scope);
     if (!scopeOk) {
       throw opError('scope_denied', `Cannot supersede fact #${repId} outside caller scope.`, 'Supersede only facts within your own 5D scope.');
     }
@@ -294,7 +338,7 @@ export async function reconcileFactCandidate(
   // Strict 5D filter: NEVER reconcile across different subjects, accounts, or domains!
   const candidates = rawRows.filter(row =>
     factVisibleInScope(scope, row, { strictDomainOnly: true }) &&
-    (!row.scope_tag || row.scope_tag === scope.scopeTag),
+    scopeTagEquals(row.scope_tag, scope),
   );
   if (candidates.length === 0) {
     const prep = await prepareFactEmbedding(input.factText).catch(() => ({ embedding: null, embedding_model: null, degraded: true }));
@@ -311,7 +355,9 @@ export async function reconcileFactCandidate(
   const hasVector = Boolean(prep.embedding && prep.embedding_model);
   let usedVector = false;
 
-  const newNorm = normalizeClaimText(input.factText);
+  const newExt = extractReconcileText(input.factText);
+  const newRawNorm = normalizeClaimText(input.factText);
+  const newBizNorm = normalizeClaimText(newExt.text);
   let best: {
     row: CandidateFactRow;
     vectorSim: number | null;
@@ -326,9 +372,8 @@ export async function reconcileFactCandidate(
 
   for (const row of candidates) {
     const oldText = row.fact ?? '';
-    const oldNorm = normalizeClaimText(oldText);
-    const exact = newNorm.length > 0 && newNorm === oldNorm;
-    const lexicalSim = tokenOverlapScore(input.factText, oldText);
+    const oldExt = extractReconcileText(oldText);
+    const rawExact = newRawNorm.length > 0 && newRawNorm === normalizeClaimText(oldText);
     let vectorSim: number | null = null;
     if (hasVector && row.embedding && row.embedding_model === prep.embedding_model) {
       const vec = parseVector(row.embedding);
@@ -347,13 +392,40 @@ export async function reconcileFactCandidate(
       row.claim_value !== null &&
       Number(row.claim_value) !== Number(input.claimValue),
     );
-    const sameNums = hasSameNumbers(input.factText, oldText);
-    const contradicts = claimConflict || hasContradictionSignal(input.factText, oldText);
-    const isExpansion = oldNorm.length >= 6 && newNorm.length > oldNorm.length && newNorm.includes(oldNorm);
-    const score = claimConflict ? 1.0 : Math.max(vectorSim ?? 0, lexicalSim, isExpansion ? 0.65 : 0);
+
+    const pureStructured = (newExt.isJson && !newExt.hasBusinessField) || (oldExt.isJson && !oldExt.hasBusinessField);
+    if (pureStructured) {
+      const exact = rawExact;
+      const score = claimConflict ? 1.0 : (exact ? 1.0 : 0);
+      if (!best || score > best.score) {
+        best = {
+          row,
+          vectorSim: null,
+          lexicalSim: exact ? 1.0 : 0,
+          score,
+          exact,
+          claimConflict,
+          contradicts: claimConflict,
+          sameNums: exact,
+          isExpansion: false,
+        };
+      }
+      continue;
+    }
+
+    const oldBizNorm = normalizeClaimText(oldExt.text);
+    const exact = rawExact || (newBizNorm.length > 0 && newBizNorm === oldBizNorm && newExt.isJson === oldExt.isJson);
+    const lexicalSim = tokenOverlapScore(newExt.text, oldExt.text);
+    const effectiveVectorSim = (newExt.isJson || oldExt.isJson)
+      ? ((lexicalSim >= 0.25 || exact || claimConflict) ? vectorSim : null)
+      : vectorSim;
+    const sameNums = hasSameNumbers(newExt.text, oldExt.text);
+    const contradicts = claimConflict || hasContradictionSignal(newExt.text, oldExt.text);
+    const isExpansion = oldBizNorm.length >= 6 && newBizNorm.length > oldBizNorm.length && newBizNorm.includes(oldBizNorm);
+    const score = claimConflict ? 1.0 : Math.max(effectiveVectorSim ?? 0, lexicalSim, isExpansion ? 0.65 : 0);
 
     if (!best || score > best.score) {
-      best = { row, vectorSim, lexicalSim, score, exact, claimConflict, contradicts, sameNums, isExpansion };
+      best = { row, vectorSim: effectiveVectorSim, lexicalSim, score, exact, claimConflict, contradicts, sameNums, isExpansion };
     }
   }
 
@@ -495,6 +567,8 @@ export async function upsertInternalMemoryMeta(
   );
 
   // Non-destructively mark superseded fact(s) invalidated in internal_memory_meta.
+  // Reality-time invalid_at is the new fact's valid_from (falling back to ingested_at).
+  const realityInvalidAt = (opts.validFrom ?? opts.ingestedAt).toISOString();
   for (const oldIdStr of opts.supersededIds) {
     const oldNum = Number(oldIdStr);
     if (!Number.isSafeInteger(oldNum) || oldNum <= 0) continue;
@@ -517,7 +591,7 @@ export async function upsertInternalMemoryMeta(
         scope.peerId ?? null,
         scope.visibility,
         opts.entitySlug,
-        opts.ingestedAt.toISOString(),
+        realityInvalidAt,
         `superseded_by:${opts.factId}`,
       ],
     );
@@ -586,7 +660,7 @@ export async function recordTemporalEdges(
             SET invalid_at = COALESCE(invalid_at, $4::timestamptz),
                 superseded_by = $5::uuid
           WHERE id = $1::uuid AND source_id = $2 AND scope_tag = $3`,
-        [supersedes, scope.sourceId, scope.scopeTag, opts.ingestedAt.toISOString(), edgeId],
+        [supersedes, scope.sourceId, scope.scopeTag, validFrom.toISOString(), edgeId],
       );
     }
 

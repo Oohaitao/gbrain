@@ -112,6 +112,7 @@ describe('Phase 2 — Chinese natural temporal intent parser', () => {
 
 describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolated PGLite', () => {
   let tmpDir: string;
+  let skillsDir: string;
   let engine: PGLiteEngine;
   let handle: InternalApiServerHandle;
   let baseUrl: string;
@@ -127,6 +128,8 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'gbrain-internal-p2-'));
+    skillsDir = join(tmpDir, 'skills');
+    mkdirSync(skillsDir, { recursive: true });
     engine = new PGLiteEngine();
     await engine.connect({ database_path: join(tmpDir, 'brain') });
     await engine.initSchema();
@@ -138,6 +141,7 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
       port: 0,
       secretMode: 'redact',
       maxRequestsPerMinute: 500,
+      skillsDir,
       log: () => {},
     });
     baseUrl = handle.url!;
@@ -429,9 +433,8 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
       createdIds.push(String(w.json.fact_id));
     }
 
-    // Seed 1 active skill + 1 deprecated skill + 1 disabled skill + 1 private skill in an isolated skillsDir
-    // (exercises GBrain's real `loadSkillTriggerIndex` + `parseSkillFrontmatter` path).
-    const skillsDir = join(tmpDir, 'skills');
+    // Seed 1 active skill + 1 deprecated skill + 1 disabled skill + 1 private skill in the
+    // server-configured skillsDir (exercises GBrain's real `loadSkillTriggerIndex` + `parseSkillFrontmatter` path).
     const writeSkill = (dirName: string, fm: string, bodyText: string) => {
       const sdir = join(skillsDir, dirName);
       mkdirSync(sdir, { recursive: true });
@@ -453,14 +456,13 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
       '# Private\n\nPrivate only.',
     );
 
-    // L0 compact directory with tight budget
+    // L0 compact directory with tight budget (no untrusted body.skills_dir needed!)
     const l0 = await req('POST', '/internal/v1/memories/index', {
       scope,
       query: 'deployment canary rollback',
       entity: 'ops/disclosure-demo',
       budget_tokens: 600,
       include_skills: true,
-      skills_dir: skillsDir,
     });
     expect(l0.status).toBe(200);
     expect(l0.json.disclosure_level).toBe('L0');
@@ -480,12 +482,12 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
 
     // L1 & L2 expand
     const counterId = `fact:${createdIds[5]}`;
-    const l1 = await req('POST', '/internal/v1/memories/expand', { scope, ids: [counterId], level: 'L1', skills_dir: skillsDir });
+    const l1 = await req('POST', '/internal/v1/memories/expand', { scope, ids: [counterId], level: 'L1' });
     expect(l1.status).toBe(200);
     expect(l1.json.items[0].timeline_before.length).toBeGreaterThanOrEqual(1);
     expect(l1.json.items[0].full_content).toBeUndefined();
 
-    const l2 = await req('POST', '/internal/v1/memories/expand', { scope, ids: [counterId, 'skill:canary-rollback'], level: 'L2', skills_dir: skillsDir });
+    const l2 = await req('POST', '/internal/v1/memories/expand', { scope, ids: [counterId, 'skill:canary-rollback'], level: 'L2' });
     expect(l2.status).toBe(200);
     expect(l2.json.items.find((i: any) => i.id === counterId).full_content).toContain('COUNTEREXAMPLE:');
     expect(l2.json.items.find((i: any) => i.id === counterId).provenance).toBe('ops/doc-5');
@@ -613,5 +615,455 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
       expect(cs.status).toBe(200);
       expect(JSON.stringify(cs.json)).not.toContain(secretMarker);
     }
+  }, 30_000);
+
+  test('P0-1. shared_knowledge uses unified scopeTag across different caller subject_ids', async () => {
+    const newsWriter = { subject_id: 'news-worker', domain: 'shared_knowledge', visibility: 'world' };
+    const sharedReader = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+    const marker = 'UNIFIED_SHARED_TAG_MARKER_P01';
+
+    const w = await req('POST', '/internal/v1/memories/write', {
+      scope: newsWriter,
+      request_id: randomUUID(),
+      entity: 'openmausbot/memory/macro-shared-p01',
+      fact: `Macro bulletin from news-worker: ${marker} CPI print surprised lower.`,
+      provenance: 'news/macro/p01',
+    });
+    expect(w.status).toBe(200);
+    const fid = String(w.json.fact_id);
+
+    // Mental model created by news-worker MUST be readable by sharedReader.
+    const mm = await req('POST', '/internal/v1/mental-models/refresh', {
+      scope: newsWriter,
+      topic: 'macro-cpi-shared-p01',
+      current_view: `Shared CPI view ${marker}`,
+      supporting_refs: [`fact:${fid}`],
+    });
+    expect(mm.status).toBe(200);
+
+    // Consolidation run by news-worker MUST be visible to sharedReader.
+    const cRun = await req('POST', '/internal/v1/consolidation/run', {
+      scope: newsWriter,
+      scales: ['day'],
+      timezone: 'Asia/Shanghai',
+    });
+    expect(cRun.status).toBe(200);
+
+    // sharedReader (different subject_id) reads fact via recall/index, reconciles duplicate -> NOOP, reads model & consolidation.
+    const rec = await req('POST', '/internal/v1/memories/recall', {
+      scope: sharedReader,
+      entity: 'openmausbot/memory/macro-shared-p01',
+      include_edges: false,
+      as_of: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(rec.status).toBe(200);
+    expect(rec.json.facts.some((f: any) => f.fact_id === fid)).toBe(true);
+
+    const dup = await req('POST', '/internal/v1/memories/write', {
+      scope: sharedReader,
+      request_id: randomUUID(),
+      entity: 'openmausbot/memory/macro-shared-p01',
+      fact: `Macro bulletin from news-worker: ${marker} CPI print surprised lower.`,
+      provenance: 'shared/macro/dup',
+    });
+    expect(dup.status).toBe(200);
+    expect(dup.json.reconcile_action).toBe('NOOP');
+    expect(String(dup.json.fact_id)).toBe(fid);
+
+    const mmGet = await req('POST', '/internal/v1/mental-models/get', {
+      scope: sharedReader,
+      topic: 'macro-cpi-shared-p01',
+    });
+    expect(mmGet.status).toBe(200);
+    expect(mmGet.json.found).toBe(true);
+    expect(mmGet.json.model.current_view).toContain(marker);
+
+    const cStatus = await req('POST', '/internal/v1/consolidation/status', { scope: sharedReader });
+    expect(cStatus.status).toBe(200);
+    expect(cStatus.json.segments.some((s: any) => s.primary_fact_ids.includes(fid))).toBe(true);
+  }, 30_000);
+
+  test('P0-2. Structured JSON facts on same entity with identical schema keys do NOT falsely UPDATE/SUPERSEDE', async () => {
+    const acct = { subject_id: 'json-acct', account_id: '501', domain: 'account_private', visibility: 'private', entity: 'alpha-adaptive-account-501' };
+    const sharedShell = {
+      schema_version: 'adaptive_memory_v2',
+      account_id: 501,
+      engine_type: 'ADAPTIVE',
+      type: 'episode_observation',
+      verification_status: 'unverified',
+      memory_epoch: 1798000000,
+      pool: 'core-crypto',
+      layer: 'MEDIUM_TERM',
+      market_source: 'binance',
+      symbol: 'BTCUSDT',
+    };
+
+    const j1 = await req('POST', '/internal/v1/memories/write', {
+      scope: acct,
+      request_id: randomUUID(),
+      provenance: 'alpha-x/501/ev-1',
+      fact: JSON.stringify({
+        ...sharedShell,
+        evidence_ref: 'ev-1',
+        text: 'Orderbook depth thinned sharply during Asian midnight session causing entry slippage.',
+      }),
+    });
+    expect(j1.status).toBe(200);
+    expect(j1.json.reconcile_action).toBe('ADD');
+
+    const j2 = await req('POST', '/internal/v1/memories/write', {
+      scope: acct,
+      request_id: randomUUID(),
+      provenance: 'alpha-x/501/ev-2',
+      fact: JSON.stringify({
+        ...sharedShell,
+        evidence_ref: 'ev-2',
+        text: 'Funding rate inverted strongly negative while open interest expanded steadily.',
+      }),
+    });
+    expect(j2.status).toBe(200);
+    expect(j2.json.reconcile_action).toBe('ADD');
+    expect(j2.json.superseded_ids).toEqual([]);
+    expect(String(j2.json.fact_id)).not.toBe(String(j1.json.fact_id));
+
+    // Pure metadata JSON snapshots (no business text field) must also ADD, never false-UPDATE.
+    const s1 = await req('POST', '/internal/v1/memories/write', {
+      scope: acct,
+      request_id: randomUUID(),
+      provenance: 'alpha-x/501/snap-1',
+      fact: JSON.stringify({ ...sharedShell, evidence_ref: 'snap-1', snapshot_id: 1001 }),
+    });
+    const s2 = await req('POST', '/internal/v1/memories/write', {
+      scope: acct,
+      request_id: randomUUID(),
+      provenance: 'alpha-x/501/snap-2',
+      fact: JSON.stringify({ ...sharedShell, evidence_ref: 'snap-2', snapshot_id: 1002 }),
+    });
+    expect(s1.json.reconcile_action).toBe('ADD');
+    expect(s2.json.reconcile_action).toBe('ADD');
+    expect(s2.json.superseded_ids).toEqual([]);
+
+    const recalled = await req('POST', '/internal/v1/memories/recall', { scope: acct });
+    expect(recalled.status).toBe(200);
+    const activeIds = recalled.json.facts.map((f: any) => String(f.id ?? f.fact_id));
+    expect(activeIds).toContain(String(j1.json.fact_id));
+    expect(activeIds).toContain(String(j2.json.fact_id));
+  }, 30_000);
+
+  test('P0-3. Slug withdrawal validates existence (404), strict write ownership (403), and invalidates page across all reads', async () => {
+    const owner = { subject_id: 'doc-owner', domain: 'user_fact', visibility: 'private' };
+    const otherUser = { subject_id: 'doc-other', domain: 'user_fact', visibility: 'private' };
+    const shared = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+    const slug = 'notes/p03-withdraw-target';
+    const uniqueBody = 'P03_WITHDRAW_SECRET_PHRASE_44821';
+
+    // Nonexistent slug MUST return 404 (not 200 expired: true).
+    const missing = await req('POST', '/internal/v1/memories/withdraw', {
+      scope: owner,
+      slug: 'notes/definitely-missing-p03',
+      request_id: randomUUID(),
+    });
+    expect(missing.status).toBe(404);
+
+    // Write owned private doc
+    const docWrite = await req('POST', '/internal/v1/memories/write', {
+      scope: owner,
+      kind: 'document',
+      slug,
+      request_id: randomUUID(),
+      content: `# Target\n\n${uniqueBody}\n`,
+    });
+    expect(docWrite.status).toBe(200);
+
+    // Cross-domain (shared) and cross-subject (otherUser) withdraw attempts MUST 403!
+    const atkShared = await req('POST', '/internal/v1/memories/withdraw', {
+      scope: shared,
+      slug,
+      request_id: randomUUID(),
+    });
+    expect(atkShared.status).toBe(403);
+    expect(atkShared.json.code).toBe('scope_denied');
+
+    const atkUser = await req('POST', '/internal/v1/memories/withdraw', {
+      scope: otherUser,
+      slug,
+      request_id: randomUUID(),
+    });
+    expect(atkUser.status).toBe(403);
+    expect(atkUser.json.code).toBe('scope_denied');
+
+    // Attach a mental model citing page:<slug> to verify cascade.
+    const mm = await req('POST', '/internal/v1/mental-models/refresh', {
+      scope: owner,
+      topic: 'p03-doc-model',
+      current_view: 'Derived from withdrawable doc',
+      supporting_refs: [`page:${slug}`],
+    });
+    expect(mm.status).toBe(200);
+
+    // Owning withdraw succeeds and marks model stale.
+    const wd1 = await req('POST', '/internal/v1/memories/withdraw', {
+      scope: owner,
+      slug,
+      request_id: randomUUID(),
+      reason: 'owner_retracted',
+    });
+    expect(wd1.status).toBe(200);
+    expect(wd1.json.expired).toBe(true);
+    expect(wd1.json.already_absent).toBe(false);
+    expect(wd1.json.affected_derived.mental_models.some((m: any) => m.topic === 'p03-doc-model' && m.stale === true)).toBe(true);
+
+    // Idempotent second withdraw returns already_absent: true.
+    const wd2 = await req('POST', '/internal/v1/memories/withdraw', {
+      scope: owner,
+      slug,
+      request_id: randomUUID(),
+    });
+    expect(wd2.status).toBe(200);
+    expect(wd2.json.expired).toBe(true);
+    expect(wd2.json.already_absent).toBe(true);
+
+    // All read surfaces MUST hide/block the withdrawn page!
+    const pgGet = await req('POST', '/internal/v1/pages/get', { scope: owner, slug });
+    expect(pgGet.status).toBe(404);
+
+    const pgList = await req('POST', '/internal/v1/pages/list', { scope: owner, slug_prefix: 'notes/p03-' });
+    expect(pgList.status).toBe(200);
+    expect(pgList.json.pages.some((p: any) => p.slug === slug)).toBe(false);
+
+    const srch = await req('POST', '/internal/v1/memories/search', { scope: owner, query: uniqueBody });
+    expect(srch.status).toBe(200);
+    expect(JSON.stringify(srch.json.results)).not.toContain(uniqueBody);
+
+    const rec = await req('POST', '/internal/v1/memories/recall', { scope: owner, query: uniqueBody });
+    expect(rec.status).toBe(200);
+    expect(JSON.stringify(rec.json.results ?? [])).not.toContain(uniqueBody);
+
+    const exp = await req('POST', '/internal/v1/memories/expand', { scope: owner, ids: [`page:${slug}`], level: 'L2' });
+    expect(exp.status).toBe(403);
+  }, 30_000);
+
+  test('P0-4. Backdated bi-temporal supersession + /memories/expand known_as_of on model & page', async () => {
+    const scope = { subject_id: 'bt-p04', account_id: '89', domain: 'account_private', visibility: 'private', entity: 'alpha-adaptive-account-89' };
+
+    // (a) Dec 1 fact A, then Dec 15 backdated fact B with valid_from = Dec 10 superseding A.
+    const fA = await req('POST', '/internal/v1/memories/write', {
+      scope,
+      request_id: randomUUID(),
+      valid_from: '2025-12-01T00:00:00Z',
+      ingested_at: '2025-12-01T00:00:00Z',
+      fact: 'Account 89 risk cap is 4% daily drawdown.',
+      provenance: 'p04/fA',
+    });
+    expect(fA.status).toBe(200);
+    const idA = String(fA.json.fact_id);
+
+    const fB = await req('POST', '/internal/v1/memories/write', {
+      scope,
+      request_id: randomUUID(),
+      replaces: idA,
+      valid_from: '2025-12-10T00:00:00Z',
+      ingested_at: '2025-12-15T00:00:00Z',
+      fact: 'Account 89 risk cap retroactively reduced to 2% daily drawdown.',
+      provenance: 'p04/fB',
+    });
+    expect(fB.status).toBe(200);
+    const idB = String(fB.json.fact_id);
+
+    // Knowledge time Dec 12: Dec 15 backdated supersession NOT YET KNOWN -> ONLY A!
+    const knownDec12 = await req('POST', '/internal/v1/memories/recall', {
+      scope,
+      known_as_of: '2025-12-12T00:00:00Z',
+    });
+    expect(knownDec12.status).toBe(200);
+    expect(knownDec12.json.facts.map((f: any) => f.fact_id)).toEqual([idA]);
+
+    // Reality time Dec 12 (with current knowledge): A ended Dec 10, B started Dec 10 -> ONLY B!
+    const asOfDec12 = await req('POST', '/internal/v1/memories/recall', {
+      scope,
+      as_of: '2025-12-12T00:00:00Z',
+    });
+    expect(asOfDec12.status).toBe(200);
+    expect(asOfDec12.json.facts.map((f: any) => f.fact_id)).toEqual([idB]);
+
+    // Reality time Dec 5: A active, B not yet valid -> ONLY A!
+    const asOfDec5 = await req('POST', '/internal/v1/memories/recall', {
+      scope,
+      as_of: '2025-12-05T00:00:00Z',
+    });
+    expect(asOfDec5.status).toBe(200);
+    expect(asOfDec5.json.facts.map((f: any) => f.fact_id)).toEqual([idA]);
+
+    // (b) /memories/expand model: with known_as_of returns v1, never leaks v2!
+    const beforeV1 = new Date(Date.now() - 5_000).toISOString();
+    const m1 = await req('POST', '/internal/v1/mental-models/refresh', {
+      scope,
+      topic: 'p04-model-bitemporal',
+      current_view: 'MODEL_VIEW_V1_INITIAL',
+      supporting_refs: [`fact:${idA}`],
+    });
+    expect(m1.status).toBe(200);
+    const modelId = String(m1.json.model.id);
+    await new Promise(r => setTimeout(r, 40));
+    const betweenModels = new Date().toISOString();
+    await new Promise(r => setTimeout(r, 40));
+    const m2 = await req('POST', '/internal/v1/mental-models/refresh', {
+      scope,
+      topic: 'p04-model-bitemporal',
+      current_view: 'MODEL_VIEW_V2_FUTURE',
+      supporting_refs: [`fact:${idB}`],
+    });
+    expect(m2.status).toBe(200);
+    expect(m2.json.model.version).toBe(2);
+
+    const expModelBefore = await req('POST', '/internal/v1/memories/expand', {
+      scope,
+      ids: [`model:${modelId}`],
+      level: 'L2',
+      known_as_of: beforeV1,
+    });
+    expect(expModelBefore.status).toBe(403);
+
+    const expModelV1 = await req('POST', '/internal/v1/memories/expand', {
+      scope,
+      ids: [`model:${modelId}`],
+      level: 'L2',
+      known_as_of: betweenModels,
+    });
+    expect(expModelV1.status).toBe(200);
+    expect(expModelV1.json.items[0].version).toBe(1);
+    expect(expModelV1.json.items[0].current_view).toBe('MODEL_VIEW_V1_INITIAL');
+    expect(JSON.stringify(expModelV1.json)).not.toContain('MODEL_VIEW_V2_FUTURE');
+
+    // (c) /memories/expand page: with known_as_of returns pre-edit body via readPageAtTime!
+    const pageScope = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+    const pageSlug = 'notes/p04-page-bitemporal';
+    const pw1 = await req('POST', '/internal/v1/memories/write', {
+      scope: pageScope,
+      kind: 'document',
+      slug: pageSlug,
+      request_id: randomUUID(),
+      content: '---\ntitle: P04 Page\n---\n\nPAGE_BODY_V1_ORIGINAL\n',
+    });
+    expect(pw1.status).toBe(200);
+    await new Promise(r => setTimeout(r, 80));
+    const betweenPages = new Date().toISOString();
+    await new Promise(r => setTimeout(r, 80));
+    const pw2 = await req('POST', '/internal/v1/memories/write', {
+      scope: pageScope,
+      kind: 'document',
+      slug: pageSlug,
+      request_id: randomUUID(),
+      expected_revision: pw1.json.revision,
+      content: '---\ntitle: P04 Page\n---\n\nPAGE_BODY_V2_FUTURE_EDIT\n',
+    });
+    expect(pw2.status).toBe(200);
+
+    const expPageV1 = await req('POST', '/internal/v1/memories/expand', {
+      scope: pageScope,
+      ids: [`page:${pageSlug}`],
+      level: 'L2',
+      known_as_of: betweenPages,
+    });
+    // Strict zero future leakage: if ledger covers the instant, it returns ONLY V1; if uncertified/unproven, it fails closed (403) without leaking V2!
+    if (expPageV1.status === 200) {
+      expect(expPageV1.json.items[0].full_content).toContain('PAGE_BODY_V1_ORIGINAL');
+      expect(expPageV1.json.items[0].full_content).not.toContain('PAGE_BODY_V2_FUTURE_EDIT');
+    } else {
+      expect(expPageV1.status).toBe(403);
+      expect(JSON.stringify(expPageV1.json)).not.toContain('PAGE_BODY_V2_FUTURE_EDIT');
+    }
+  }, 30_000);
+
+  test('P1-5, P1-6, P1-7. NOOP write receipts, L0 counterexample relevance gate, and exact skill lookup (>20 skills + ignore body.skills_dir)', async () => {
+    // P1-5: Semantic NOOP registers request_id -> matchedFactId receipt.
+    const scope = { subject_id: 'p15-bot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-p15-bot' };
+    const otherScope = { subject_id: 'p15-other', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-p15-other' };
+    const first = await req('POST', '/internal/v1/memories/write', {
+      scope,
+      request_id: randomUUID(),
+      fact: 'Always verify spread depth before executing market orders during reopen.',
+      provenance: 'p15/orig',
+    });
+    expect(first.status).toBe(200);
+    const origId = String(first.json.fact_id);
+
+    const noopReqId = randomUUID();
+    const noopWrite = await req('POST', '/internal/v1/memories/write', {
+      scope,
+      request_id: noopReqId,
+      fact: 'Always verify spread depth before executing market orders during reopen!',
+      provenance: 'p15/dup',
+    });
+    expect(noopWrite.status).toBe(200);
+    expect(noopWrite.json.reconcile_action).toBe('NOOP');
+
+    const checkOwn = await req('POST', '/internal/v1/memories/writes/check', { scope, request_id: noopReqId });
+    expect(checkOwn.status).toBe(200);
+    expect(checkOwn.json.found).toBe(true);
+    expect(checkOwn.json.write_status).toBe('committed');
+    expect(checkOwn.json.state).toBe('committed');
+    expect(checkOwn.json.outcome.status).toBe('duplicate');
+    expect(String(checkOwn.json.outcome.id)).toBe(origId);
+
+    const checkForeign = await req('POST', '/internal/v1/memories/writes/check', { scope: otherScope, request_id: noopReqId });
+    expect(checkForeign.status).toBe(200);
+    expect(checkForeign.json.found).toBe(false);
+
+    // P1-6: Unrelated counterexample must NOT crowd out relevant item under tight L0 budget.
+    const idxScope = { subject_id: 'p16-bot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-p16-bot' };
+    await req('POST', '/internal/v1/memories/write', {
+      scope: idxScope,
+      request_id: randomUUID(),
+      reconcile: false,
+      is_counterexample: true,
+      fact: 'Completely unrelated gardening counterexample about watering indoor ferns and orchids.',
+      provenance: 'p16/unrelated',
+    });
+    const rel = await req('POST', '/internal/v1/memories/write', {
+      scope: idxScope,
+      request_id: randomUUID(),
+      reconcile: false,
+      fact: 'Kubernetes ingress TLS certificate renewal requires cert-manager webhook readiness.',
+      provenance: 'p16/relevant',
+    });
+    const relId = `fact:${String(rel.json.fact_id)}`;
+    const l0Tight = await req('POST', '/internal/v1/memories/index', {
+      scope: idxScope,
+      query: 'Kubernetes ingress TLS certificate renewal',
+      budget_tokens: 180,
+      limit: 1,
+      include_skills: false,
+    });
+    expect(l0Tight.status).toBe(200);
+    expect(l0Tight.json.items.map((i: any) => i.id)).toEqual([relId]);
+
+    // P1-7: Exact skill lookup past 20 items & ignore untrusted body.skills_dir.
+    const shared = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+    for (let i = 1; i <= 25; i++) {
+      const name = `bulk-skill-${String(i).padStart(2, '0')}`;
+      const sd = join(skillsDir, name);
+      mkdirSync(sd, { recursive: true });
+      writeFileSync(join(sd, 'SKILL.md'), `---\nname: ${name}\ndescription: Active bulk skill ${i}\nversion: 1.0.${i}\ntriggers:\n  - bulk\n---\n\n# ${name}\n`, 'utf8');
+    }
+    const fakeDir = join(tmpDir, 'untrusted-skills');
+    mkdirSync(join(fakeDir, 'rogue-skill'), { recursive: true });
+    writeFileSync(join(fakeDir, 'rogue-skill', 'SKILL.md'), `---\nname: rogue-skill\ndescription: Should never load\ntriggers:\n  - rogue\n---\n`, 'utf8');
+
+    const exp25 = await req('POST', '/internal/v1/memories/expand', {
+      scope: shared,
+      ids: ['skill:bulk-skill-25'],
+      level: 'L2',
+    });
+    expect(exp25.status).toBe(200);
+    expect(exp25.json.items[0].name).toBe('bulk-skill-25');
+
+    const expRogue = await req('POST', '/internal/v1/memories/expand', {
+      scope: shared,
+      ids: ['skill:rogue-skill'],
+      level: 'L2',
+      skills_dir: fakeDir,
+    });
+    expect(expRogue.status).toBe(403);
   }, 30_000);
 });
