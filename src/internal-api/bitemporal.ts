@@ -296,7 +296,7 @@ export async function loadScopedFactsBiTemporal(
     const coldReason = authorityTier === 'whitelist_non_decaying'
       ? null
       : (typeof row.util_cold_reason === 'string' ? row.util_cold_reason : null);
-    if (lifecycleState === 'cold_archived' && !opts.includeCold && !opts.includeInvalidated) {
+    if (lifecycleState === 'cold_archived' && !opts.includeCold) {
       continue;
     }
 

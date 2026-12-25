@@ -67,6 +67,9 @@ export function classifyFactForTriage(fact: ProjectedBiTemporalFact): { decision
   ) {
     return { decision: 'keep', reason: 'verified_evidence' };
   }
+  if (fact.cited_count > 0) {
+    return { decision: 'keep', reason: 'cited_in_work' };
+  }
   const hasEvidenceRefs = Array.isArray(fact.meta_json.evidence_refs) && fact.meta_json.evidence_refs.length > 0;
   if (
     fact.parent_fact_ids.length > 0 ||

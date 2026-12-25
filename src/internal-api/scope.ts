@@ -34,7 +34,14 @@ export const SCOPE_TAG_PREFIX = 'gbrain-scope:v1:';
 export const FRONTMATTER_SCOPE_TAG_KEY = 'gbrain_scope_tag';
 
 const AGENT_PRIVATE_ENTITY_RE = /^openmausbot-self-/i;
+const OPENMAUSBOT_HASHED_SHARD_RE = /^(openmausbot-self-[a-f0-9]{28})-\d+$/i;
 const ACCOUNT_PRIVATE_ENTITY_RE = /(?:^|[/-])account-(\d+)(?:\/|$)|^quant\/equity\/owner-(\d+)(?:\/account-(\d+))?|^alpha-x-.*-owner-(\d+)$|^openmausbot-[a-f0-9]{28}$/i;
+
+export function canonicalAgentPrivateSubject(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  const match = OPENMAUSBOT_HASHED_SHARD_RE.exec(lower);
+  return match ? match[1]! : lower;
+}
 
 export function isAgentPrivateSlug(value: string | null | undefined): boolean {
   return typeof value === 'string' && AGENT_PRIVATE_ENTITY_RE.test(value.trim());
@@ -69,6 +76,10 @@ export function agentPrivateRefMatchesSubject(ref: string, subjectId: string): b
   const s = subjectId.trim().toLowerCase();
   if (!r || !s) return false;
   if (r === s || r.startsWith(`${s}-`) || r.startsWith(`${s}/`)) return true;
+  if (OPENMAUSBOT_HASHED_SHARD_RE.test(s)) {
+    const cs = canonicalAgentPrivateSubject(s);
+    if (r === cs || r.startsWith(`${cs}-`) || r.startsWith(`${cs}/`)) return true;
+  }
   if (!isAgentPrivateSlug(s)) {
     const prefixed = `openmausbot-self-${s}`;
     if (r === prefixed || r.startsWith(`${prefixed}-`) || r.startsWith(`${prefixed}/`)) return true;
@@ -107,26 +118,46 @@ export function encodeScopeTag(domain: MemoryDomain, subjectId: string, accountI
   if (domain === 'shared_knowledge') {
     return `${SCOPE_TAG_PREFIX}shared_knowledge:world`;
   }
+  if (domain === 'agent_private') {
+    return `${SCOPE_TAG_PREFIX}agent_private:${canonicalAgentPrivateSubject(subjectId)}`;
+  }
   if (domain === 'account_private') {
-    return `${SCOPE_TAG_PREFIX}account_private:${accountId ?? subjectId}`;
+    return `${SCOPE_TAG_PREFIX}account_private:${(accountId ?? subjectId).trim().toLowerCase()}`;
   }
   if (domain === 'peer_relation') {
-    const pair = [subjectId.toLowerCase(), (peerId ?? '').toLowerCase()].sort().join('|');
+    const pair = [canonicalAgentPrivateSubject(subjectId), canonicalAgentPrivateSubject(peerId ?? '')].sort().join('|');
     return `${SCOPE_TAG_PREFIX}peer_relation:${pair}`;
   }
-  return `${SCOPE_TAG_PREFIX}${domain}:${subjectId}`;
+  return `${SCOPE_TAG_PREFIX}${domain}:${subjectId.trim().toLowerCase()}`;
 }
 
 /**
  * Check whether a stored `scope_tag` belongs to the caller's normalized scope.
  * Unifies `shared_knowledge` across all caller `subject_id`s (including legacy
- * `gbrain-scope:v1:shared_knowledge:<caller>` tags written before P0-1).
+ * `gbrain-scope:v1:shared_knowledge:<caller>` tags written before P0-1) and
+ * OpenMausBot 28-hex hashed shard subjects with their base subject.
  */
 export function scopeTagEquals(storedTag: string | null | undefined, scope: NormalizedScope): boolean {
   if (!storedTag) return true;
   if (storedTag.toLowerCase() === scope.scopeTag.toLowerCase()) return true;
   if (scope.domain === 'shared_knowledge' && storedTag.toLowerCase().startsWith(`${SCOPE_TAG_PREFIX}shared_knowledge:`)) {
     return true;
+  }
+  const parsed = parseScopeTag(storedTag);
+  if (!parsed || parsed.domain !== scope.domain) return false;
+  if (parsed.domain === 'agent_private') {
+    return canonicalAgentPrivateSubject(parsed.principal) === canonicalAgentPrivateSubject(scope.subjectId);
+  }
+  if (parsed.domain === 'account_private') {
+    return parsed.principal.trim().toLowerCase() === (scope.accountId ?? scope.subjectId).trim().toLowerCase();
+  }
+  if (parsed.domain === 'peer_relation') {
+    const actual = parsed.principal.split('|').map(canonicalAgentPrivateSubject).sort().join('|');
+    const expected = scope.scopeTag.toLowerCase().slice(`${SCOPE_TAG_PREFIX}peer_relation:`.length);
+    return actual === expected;
+  }
+  if (parsed.domain === 'user_fact') {
+    return parsed.principal.trim().toLowerCase() === scope.subjectId.trim().toLowerCase();
   }
   return false;
 }
@@ -322,17 +353,18 @@ export function ensurePrivateDocumentFrontmatter(content: string, scope: Normali
 function scopeTagMatches(parsedTag: ParsedScopeTag, scope: NormalizedScope, vis: string, domains: readonly MemoryDomain[]): boolean {
   if (!domains.includes(parsedTag.domain)) return false;
   if (parsedTag.domain === 'agent_private') {
-    return vis === 'private' && parsedTag.principal.toLowerCase() === scope.subjectId.toLowerCase();
+    return vis === 'private' && canonicalAgentPrivateSubject(parsedTag.principal) === canonicalAgentPrivateSubject(scope.subjectId);
   }
   if (parsedTag.domain === 'account_private') {
-    return vis === 'private' && parsedTag.principal.toLowerCase() === (scope.accountId ?? scope.subjectId).toLowerCase();
+    return vis === 'private' && parsedTag.principal.trim().toLowerCase() === (scope.accountId ?? scope.subjectId).trim().toLowerCase();
   }
   if (parsedTag.domain === 'peer_relation') {
+    const actual = parsedTag.principal.split('|').map(canonicalAgentPrivateSubject).sort().join('|');
     const expected = encodeScopeTag('peer_relation', scope.subjectId, undefined, scope.peerId).slice(`${SCOPE_TAG_PREFIX}peer_relation:`.length);
-    return parsedTag.principal.toLowerCase() === expected.toLowerCase();
+    return actual === expected;
   }
   if (parsedTag.domain === 'user_fact') {
-    return parsedTag.principal.toLowerCase() === scope.subjectId.toLowerCase() && (scope.visibility === 'private' || vis === 'world');
+    return parsedTag.principal.trim().toLowerCase() === scope.subjectId.trim().toLowerCase() && (scope.visibility === 'private' || vis === 'world');
   }
   if (parsedTag.domain === 'shared_knowledge') {
     return vis === 'world';

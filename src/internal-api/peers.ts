@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../core/engine.ts';
 import { opError } from '../core/ops/contract.ts';
 import { ensureInternalCognitiveSchema } from './schema.ts';
-import { isRestrictedPrivateSlug, validateScope } from './scope.ts';
+import { canonicalAgentPrivateSubject, isRestrictedPrivateSlug, validateScope } from './scope.ts';
 import { assertRefsWithinScope } from './mental-models.ts';
 import { parseOptionalIso } from './bitemporal.ts';
 import {
@@ -124,14 +124,14 @@ function resolveAndValidatePeerTarget(
 
   if (peerRole === 'self') {
     const targetPeerId = suppliedPeer ?? scope.subjectId;
-    if (targetPeerId.toLowerCase() !== scope.subjectId.toLowerCase()) {
+    if (canonicalAgentPrivateSubject(targetPeerId) !== canonicalAgentPrivateSubject(scope.subjectId)) {
       throw opError(
         'scope_denied',
         `Cannot attribute peer_role "self" profile to foreign peer "${targetPeerId}".`,
         'Use peer_role "peer" with peer_relation scope to model another agent, never rewrite a peer as self.',
       );
     }
-    return { peerRole, targetPeerId: scope.subjectId };
+    return { peerRole, targetPeerId: canonicalAgentPrivateSubject(scope.subjectId) };
   }
 
   if (peerRole === 'owner') {
@@ -145,9 +145,10 @@ function resolveAndValidatePeerTarget(
   // peerRole === 'peer'
   if (scope.domain === 'peer_relation') {
     const targetPeerId = suppliedPeer ?? scope.peerId!;
+    const canonicalTarget = canonicalAgentPrivateSubject(targetPeerId);
     const matchesParticipant =
-      targetPeerId.toLowerCase() === (scope.peerId ?? '').toLowerCase() ||
-      targetPeerId.toLowerCase() === scope.subjectId.toLowerCase();
+      canonicalTarget === canonicalAgentPrivateSubject(scope.peerId ?? '') ||
+      canonicalTarget === canonicalAgentPrivateSubject(scope.subjectId);
     if (!matchesParticipant) {
       throw opError(
         'scope_denied',
@@ -155,7 +156,7 @@ function resolveAndValidatePeerTarget(
         'Model only participants declared in the symmetric peer_relation scope.',
       );
     }
-    return { peerRole, targetPeerId };
+    return { peerRole, targetPeerId: canonicalTarget };
   }
 
   if (!suppliedPeer) {
@@ -338,7 +339,8 @@ export async function handlePeerProfileGet(
   const peerRole = typeof body.peer_role === 'string' && (PEER_ROLES as readonly string[]).includes(body.peer_role.trim().toLowerCase())
     ? body.peer_role.trim().toLowerCase() as PeerRole
     : undefined;
-  const peerId = nonEmptyString(body.peer_id) ?? (scope.domain === 'peer_relation' ? scope.peerId : undefined);
+  const rawPeerId = nonEmptyString(body.peer_id) ?? (scope.domain === 'peer_relation' ? scope.peerId : undefined);
+  const peerId = rawPeerId ? canonicalAgentPrivateSubject(rawPeerId) : undefined;
   const knownAsOf = parseOptionalIso(body.known_as_of, 'known_as_of');
 
   if (!id && !peerId && !peerRole) {

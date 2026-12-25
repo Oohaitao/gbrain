@@ -508,4 +508,332 @@ describe('Phase 3 — utility closed-loop, deterministic triage, symmetric peers
       expect(JSON.stringify(atkDia.json)).not.toContain('Revised liquidity thesis');
     }
   }, 30_000);
+
+  test('5. Audit P0-1: dialectic hides cold_archived noise by default and exposes it only with include_cold=true', async () => {
+    const scope = { subject_id: 'p01-bot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-p01-bot' };
+    const marker = 'COLD_NOISE_DIALECTIC_MARKER_5501';
+    const w = await req('POST', '/internal/v1/memories/write', {
+      scope, request_id: randomUUID(), reconcile: false,
+      fact: `Archive candidate thesis: ${marker} observed once.`,
+      provenance: 'audit/p01',
+    });
+    expect(w.status).toBe(200);
+    const factId = String(w.json.fact_id);
+
+    for (let i = 1; i <= 5; i++) {
+      const r = await req('POST', '/internal/v1/memories/utility/report', {
+        scope, task_id: `p01-shown-${i}`,
+        events: [{ fact_id: factId, event_type: 'shown' }],
+      });
+      expect(r.status).toBe(200);
+    }
+
+    const stats = await req('POST', '/internal/v1/memories/utility/stats', { scope, fact_ids: [factId] });
+    expect(stats.json.items[0].lifecycle_state).toBe('cold_archived');
+
+    const diaDefault = await req('POST', '/internal/v1/memories/dialectic', {
+      scope, query: marker, include_peers: false,
+    });
+    expect(diaDefault.status).toBe(200);
+    expect(diaDefault.json.sufficient_evidence).toBe(false);
+    expect(diaDefault.json.supporting_evidence).toHaveLength(0);
+    expect(diaDefault.json.citations).toHaveLength(0);
+    expect(diaDefault.json.evolution_timeline).toHaveLength(0);
+    expect(JSON.stringify({
+      ev: diaDefault.json.supporting_evidence,
+      cit: diaDefault.json.citations,
+      tl: diaDefault.json.evolution_timeline,
+    })).not.toContain(marker);
+
+    const diaCold = await req('POST', '/internal/v1/memories/dialectic', {
+      scope, query: marker, include_cold: true, include_peers: false,
+    });
+    expect(diaCold.status).toBe(200);
+    expect(diaCold.json.sufficient_evidence).toBe(true);
+    expect(JSON.stringify(diaCold.json)).toContain(marker);
+  }, 30_000);
+
+  test('6. Audit P0-2: mixed-case subject_id utility reporting deduplicates idempotently without LEFT JOIN duplication', async () => {
+    const upperScope = { subject_id: 'MixedCaseBot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-MixedCaseBot' };
+    const lowerScope = { subject_id: 'mixedcasebot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-mixedcasebot' };
+    const marker = 'MIXED_CASE_DEDUP_MARKER_6602';
+
+    const w = await req('POST', '/internal/v1/memories/write', {
+      scope: upperScope, request_id: randomUUID(), reconcile: false,
+      fact: `Case normalization invariant check: ${marker}.`,
+      provenance: 'audit/p02',
+    });
+    expect(w.status).toBe(200);
+    const factId = String(w.json.fact_id);
+
+    const r1 = await req('POST', '/internal/v1/memories/utility/report', {
+      scope: upperScope, task_id: 'mc-t1',
+      events: [{ fact_id: factId, event_type: 'shown' }],
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.json.reported).toBe(1);
+
+    const r2 = await req('POST', '/internal/v1/memories/utility/report', {
+      scope: lowerScope, task_id: 'mc-t1',
+      events: [{ fact_id: factId, event_type: 'shown' }],
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.json.reported).toBe(0);
+    expect(r2.json.deduplicated).toBe(1);
+
+    const stats = await req('POST', '/internal/v1/memories/utility/stats', { scope: lowerScope, fact_ids: [factId] });
+    expect(stats.json.items).toHaveLength(1);
+    expect(stats.json.items[0].shown_count).toBe(1);
+
+    const rec = await req('POST', '/internal/v1/memories/recall', { scope: upperScope, entity: upperScope.entity });
+    expect(rec.status).toBe(200);
+    expect(rec.json.facts.filter((f: any) => String(f.id ?? f.fact_id) === factId)).toHaveLength(1);
+
+    const idx = await req('POST', '/internal/v1/memories/index', { scope: lowerScope, budget_tokens: 1500, include_skills: false });
+    expect(idx.status).toBe(200);
+    expect(idx.json.items.filter((i: any) => i.raw_id === factId)).toHaveLength(1);
+  }, 30_000);
+
+  test('7. Audit P0-3: dialectic known_as_of prevents future leakage from updated segments and mental models', async () => {
+    const scope = { subject_id: 'p03-bot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-p03-bot' };
+
+    const segInit = await req('POST', '/internal/v1/memories/write', {
+      scope, request_id: randomUUID(), reconcile: false,
+      fact: 'Initial morning observation SEG_INITIAL_V1_3301 on spot spread stability.',
+      provenance: 'audit/p03-seg1',
+    });
+    expect(segInit.status).toBe(200);
+    const con1 = await req('POST', '/internal/v1/consolidation/run', { scope, scales: ['day'], timezone: 'Asia/Shanghai' });
+    expect(con1.status).toBe(200);
+    expect(con1.json.segments.length).toBeGreaterThanOrEqual(1);
+
+    const mm1 = await req('POST', '/internal/v1/mental-models/refresh', {
+      scope, topic: 'p03-regime-topic',
+      current_view: 'Early hypothesis MODEL_ALPHA_V1_4412 holds in calm markets.',
+      supporting_refs: [`fact:${String(segInit.json.fact_id)}`],
+    });
+    expect(mm1.status).toBe(200);
+
+    await new Promise(r => setTimeout(r, 60));
+    const tMid = new Date().toISOString();
+    await new Promise(r => setTimeout(r, 60));
+
+    // Update the SAME day consolidation segment with future keyword.
+    const segLater = await req('POST', '/internal/v1/memories/write', {
+      scope, request_id: randomUUID(), reconcile: false,
+      fact: 'Evening shock observation SEG_FUTURE_ONLY_7731 invalidated earlier calm spread.',
+      provenance: 'audit/p03-seg2',
+    });
+    expect(segLater.status).toBe(200);
+    const con2 = await req('POST', '/internal/v1/consolidation/run', { scope, scales: ['day'], timezone: 'Asia/Shanghai' });
+    expect(con2.status).toBe(200);
+
+    // Refresh mental model to V2 replacing view with future-only keyword.
+    const mm2 = await req('POST', '/internal/v1/mental-models/refresh', {
+      scope, topic: 'p03-regime-topic',
+      current_view: 'Updated thesis MODEL_BETA_FUTURE_V2_9981 requires depth confirmation.',
+      supporting_refs: [`fact:${String(segLater.json.fact_id)}`],
+    });
+    expect(mm2.status).toBe(200);
+
+    // Querying future segment keyword at tMid MUST NOT leak updated segment.
+    const diaSegPast = await req('POST', '/internal/v1/memories/dialectic', {
+      scope, query: 'SEG_FUTURE_ONLY_7731', known_as_of: tMid, include_peers: false,
+    });
+    expect(diaSegPast.status).toBe(200);
+    expect(diaSegPast.json.sufficient_evidence).toBe(false);
+    expect(diaSegPast.json.consolidation_segments).toHaveLength(0);
+    expect(diaSegPast.json.supporting_evidence).toHaveLength(0);
+    expect(diaSegPast.json.citations).toHaveLength(0);
+
+    // Querying future mental model keyword at tMid MUST NOT pre-filter via future m.current_view.
+    const diaMmFuturePast = await req('POST', '/internal/v1/memories/dialectic', {
+      scope, query: 'MODEL_BETA_FUTURE_V2_9981', known_as_of: tMid, include_peers: false,
+    });
+    expect(diaMmFuturePast.status).toBe(200);
+    expect(diaMmFuturePast.json.mental_models).toHaveLength(0);
+    expect(diaMmFuturePast.json.sufficient_evidence).toBe(false);
+
+    // Querying V1 mental model keyword at tMid MUST return V1 cleanly without V2 text.
+    const diaMmV1Past = await req('POST', '/internal/v1/memories/dialectic', {
+      scope, query: 'MODEL_ALPHA_V1_4412', known_as_of: tMid, include_peers: false,
+    });
+    expect(diaMmV1Past.status).toBe(200);
+    expect(diaMmV1Past.json.mental_models).toHaveLength(1);
+    expect(diaMmV1Past.json.mental_models[0].version).toBe(1);
+    expect(diaMmV1Past.json.mental_models[0].current_view).toContain('MODEL_ALPHA_V1_4412');
+    expect(JSON.stringify(diaMmV1Past.json)).not.toContain('MODEL_BETA_FUTURE_V2_9981');
+  }, 30_000);
+
+  test('8. Audit P0-4: 28-hex hashed shard unifies with base subject while isolating foreign hashes & non-hex bots', async () => {
+    const baseSubj = 'openmausbot-self-0123456789abcdef0123456789ab';
+    const shard0 = `${baseSubj}-0`;
+    const shard1 = `${baseSubj}-1`;
+    const foreignHash = 'openmausbot-self-fedcba9876543210fedcba987654-0';
+    const bot1 = 'openmausbot-self-bot-1-0';
+    const bot10 = 'openmausbot-self-bot-10-0';
+
+    const baseScope = { subject_id: baseSubj, domain: 'agent_private', visibility: 'private' };
+    const s0Scope = { subject_id: shard0, domain: 'agent_private', visibility: 'private', entity: shard0 };
+    const s1Scope = { subject_id: shard1, domain: 'agent_private', visibility: 'private', entity: shard1 };
+    const foreignScope = { subject_id: foreignHash, domain: 'agent_private', visibility: 'private', entity: foreignHash };
+    const bot1Scope = { subject_id: bot1, domain: 'agent_private', visibility: 'private', entity: bot1 };
+    const bot10Scope = { subject_id: bot10, domain: 'agent_private', visibility: 'private', entity: bot10 };
+
+    const s0Fact = await req('POST', '/internal/v1/memories/write', {
+      scope: s0Scope, request_id: randomUUID(), reconcile: false,
+      fact: 'Shard0 personal experience: SHARD0_CANON_EXP_1101 check depth before order.',
+      provenance: 'audit/p04-s0',
+    });
+    expect(s0Fact.status).toBe(200);
+    const s0FactId = String(s0Fact.json.fact_id);
+
+    const s1Fact = await req('POST', '/internal/v1/memories/write', {
+      scope: s1Scope, request_id: randomUUID(), reconcile: false,
+      fact: 'Shard1 personal experience: SHARD1_CANON_EXP_2202 verify margin buffers.',
+      provenance: 'audit/p04-s1',
+    });
+    expect(s1Fact.status).toBe(200);
+    const s1FactId = String(s1Fact.json.fact_id);
+
+    // Base subject can cite shard0 fact when upserting owner & self peer profiles.
+    const upOwner = await req('POST', '/internal/v1/peers/profile/upsert', {
+      scope: baseScope, peer_role: 'owner', summary: 'Owner prefers strict depth checks',
+      supporting_refs: [`fact:${s0FactId}`],
+    });
+    expect(upOwner.status).toBe(200);
+    const ownerId = String(upOwner.json.profile.id);
+
+    const upSelf = await req('POST', '/internal/v1/peers/profile/upsert', {
+      scope: baseScope, peer_role: 'self', peer_id: shard0, summary: 'Self profile across shards',
+      supporting_refs: [`fact:${s0FactId}`],
+    });
+    expect(upSelf.status).toBe(200);
+    const selfId = String(upSelf.json.profile.id);
+
+    // Both base and shard0 read the exact same owner & self profiles.
+    const getOwnerByShard = await req('POST', '/internal/v1/peers/profile/get', { scope: s0Scope, peer_role: 'owner', peer_id: 'owner' });
+    expect(getOwnerByShard.status).toBe(200);
+    expect(getOwnerByShard.json.found).toBe(true);
+    expect(getOwnerByShard.json.profile.id).toBe(ownerId);
+
+    const getSelfByShard = await req('POST', '/internal/v1/peers/profile/get', { scope: s0Scope, peer_role: 'self', peer_id: shard0 });
+    expect(getSelfByShard.status).toBe(200);
+    expect(getSelfByShard.json.found).toBe(true);
+    expect(getSelfByShard.json.profile.id).toBe(selfId);
+
+    const listByShard = await req('POST', '/internal/v1/peers/profile/list', { scope: s0Scope });
+    expect(listByShard.json.profiles.map((p: any) => p.id).sort()).toEqual([ownerId, selfId].sort());
+
+    // Dialectic from shard0 without entity filter sees BOTH shard facts & owner/self profiles.
+    const diaNoEntity = await req('POST', '/internal/v1/memories/dialectic', {
+      scope: { subject_id: shard0, domain: 'agent_private', visibility: 'private' },
+      query: 'SHARD0_CANON_EXP_1101 SHARD1_CANON_EXP_2202 depth margin',
+    });
+    expect(diaNoEntity.status).toBe(200);
+    expect(JSON.stringify(diaNoEntity.json)).toContain(s0FactId);
+    expect(JSON.stringify(diaNoEntity.json)).toContain(s1FactId);
+    expect(diaNoEntity.json.peer_profiles.map((p: any) => p.id).sort()).toEqual([ownerId, selfId].sort());
+
+    // Dialectic from shard0 WITH entity=shard0 filters to shard0 fact only while retaining owner/self profiles.
+    const diaWithEntity = await req('POST', '/internal/v1/memories/dialectic', {
+      scope: s0Scope,
+      entity: shard0,
+      query: 'SHARD0_CANON_EXP_1101 SHARD1_CANON_EXP_2202 depth margin',
+    });
+    expect(diaWithEntity.status).toBe(200);
+    expect(diaWithEntity.json.supporting_evidence.some((e: any) => e.ref === `fact:${s0FactId}`)).toBe(true);
+    expect(diaWithEntity.json.supporting_evidence.some((e: any) => e.ref === `fact:${s1FactId}`)).toBe(false);
+    expect(diaWithEntity.json.peer_profiles.map((p: any) => p.id).sort()).toEqual([ownerId, selfId].sort());
+
+    // Distinct 28-hex hash remains strictly isolated.
+    const foreignCite = await req('POST', '/internal/v1/peers/profile/upsert', {
+      scope: foreignScope, peer_role: 'owner', summary: 'foreign smuggle', supporting_refs: [`fact:${s0FactId}`],
+    });
+    expect(foreignCite.status).toBe(403);
+    expect(foreignCite.json.code).toBe('scope_denied');
+    const foreignList = await req('POST', '/internal/v1/peers/profile/list', { scope: foreignScope });
+    expect(foreignList.json.profiles).toHaveLength(0);
+    const foreignDia = await req('POST', '/internal/v1/memories/dialectic', {
+      scope: foreignScope, query: 'SHARD0_CANON_EXP_1101',
+    });
+    expect(foreignDia.json.sufficient_evidence).toBe(false);
+    expect(foreignDia.json.peer_profiles).toHaveLength(0);
+
+    // Non-28-hex bots (`bot-1-0` vs `bot-10-0`) remain strictly isolated.
+    const b1Fact = await req('POST', '/internal/v1/memories/write', {
+      scope: bot1Scope, request_id: randomUUID(), reconcile: false,
+      fact: 'BOT1_PRIVATE_ONLY_8811 strategy note.', provenance: 'audit/p04-b1',
+    });
+    expect(b1Fact.status).toBe(200);
+    const b10Cite = await req('POST', '/internal/v1/peers/profile/upsert', {
+      scope: bot10Scope, peer_role: 'owner', summary: 'non-hex smuggle', supporting_refs: [`fact:${String(b1Fact.json.fact_id)}`],
+    });
+    expect(b10Cite.status).toBe(403);
+    expect(b10Cite.json.code).toBe('scope_denied');
+    const b10Dia = await req('POST', '/internal/v1/memories/dialectic', {
+      scope: bot10Scope, query: 'BOT1_PRIVATE_ONLY_8811',
+    });
+    expect(b10Dia.json.sufficient_evidence).toBe(false);
+  }, 30_000);
+
+  test('9. Audit P1-5 & P1-6: triage protects cited idle facts and dialectic strips withdrawn refs from peer profiles', async () => {
+    const scope = { subject_id: 'p1516-bot', domain: 'agent_private', visibility: 'private', entity: 'openmausbot-self-p1516-bot' };
+
+    // P1-5: idle-pattern fact with cited_count > 0 must be kept with reason 'cited_in_work'.
+    const citedIdle = await req('POST', '/internal/v1/memories/write', {
+      scope, request_id: randomUUID(), reconcile: false,
+      fact: 'Routine scan: no changes detected, keep waiting.',
+      provenance: 'audit/p15-idle',
+    });
+    expect(citedIdle.status).toBe(200);
+    const idleId = String(citedIdle.json.fact_id);
+
+    const citeRep = await req('POST', '/internal/v1/memories/utility/report', {
+      scope, task_id: 'p15-cite-1',
+      events: [{ fact_id: idleId, event_type: 'cited' }],
+    });
+    expect(citeRep.status).toBe(200);
+
+    const tri = await req('POST', '/internal/v1/consolidation/triage', { scope, fact_ids: [idleId] });
+    expect(tri.status).toBe(200);
+    expect(tri.json.kept_ids).toContain(idleId);
+    expect(tri.json.cold_archived_ids).not.toContain(idleId);
+    const idleDecision = tri.json.decisions.find((d: any) => d.fact_id === idleId);
+    expect(idleDecision?.reason).toBe('cited_in_work');
+
+    // P1-6: withdrawn supporting_refs & counterexample_refs are stripped from dialectic peer_profiles.
+    const supFact = await req('POST', '/internal/v1/memories/write', {
+      scope, request_id: randomUUID(), reconcile: false,
+      fact: 'P16_WITHDRAWN_SUPPORT_REF evidence for peer profile.',
+      provenance: 'audit/p16-sup',
+    });
+    const ctrFact = await req('POST', '/internal/v1/memories/write', {
+      scope, request_id: randomUUID(), reconcile: false, is_counterexample: true,
+      fact: 'P16_WITHDRAWN_COUNTER_REF counterexample for peer profile.',
+      provenance: 'audit/p16-ctr',
+    });
+    const supId = String(supFact.json.fact_id);
+    const ctrId = String(ctrFact.json.fact_id);
+
+    const up = await req('POST', '/internal/v1/peers/profile/upsert', {
+      scope, peer_role: 'self', summary: 'P16 peer profile self check',
+      supporting_refs: [`fact:${supId}`],
+      counterexample_refs: [`fact:${ctrId}`],
+    });
+    expect(up.status).toBe(200);
+    const profileId = String(up.json.profile.id);
+
+    await req('POST', '/internal/v1/memories/withdraw', { scope, fact_id: supId, request_id: randomUUID() });
+    await req('POST', '/internal/v1/memories/withdraw', { scope, fact_id: ctrId, request_id: randomUUID() });
+
+    const dia = await req('POST', '/internal/v1/memories/dialectic', {
+      scope, query: 'P16 peer profile self check',
+    });
+    expect(dia.status).toBe(200);
+    const prof = dia.json.peer_profiles.find((p: any) => p.id === profileId);
+    expect(prof).toBeTruthy();
+    expect(prof.supporting_refs).not.toContain(`fact:${supId}`);
+    expect(prof.counterexample_refs).not.toContain(`fact:${ctrId}`);
+  }, 30_000);
 });

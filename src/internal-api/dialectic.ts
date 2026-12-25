@@ -203,9 +203,6 @@ async function loadDialecticMentalModels(
   );
   const out: Array<Record<string, unknown>> = [];
   for (const m of rows) {
-    const modelText = `${String(m.topic ?? '')} ${String(m.prior_view ?? '')} ${String(m.current_view ?? '')}`;
-    if ((semanticQuery || topic) && matchScore(semanticQuery, topic, modelText) < 0.08) continue;
-
     const vRows = await engine.executeRaw<Record<string, unknown>>(
       `SELECT version, prior_view, current_view, causal_links, supporting_refs,
               counterexample_refs, validity_boundary, invalidation_conditions, trigger_event, recorded_at
@@ -219,6 +216,8 @@ async function loadDialecticMentalModels(
     // Strict zero future leakage: omit model entirely if no version existed by known_as_of.
     if (knownAsOf && vRows.length === 0) continue;
     const head = vRows[0] ?? m;
+    const modelText = `${String(m.topic ?? '')} ${String(head.prior_view ?? '')} ${String(head.current_view ?? '')}`;
+    if ((semanticQuery || topic) && matchScore(semanticQuery, topic, modelText) < 0.08) continue;
     const supRefs = parseJsonArr<string>(head.supporting_refs).filter(r => !refMatchesAnySet(r, withdrawnRefs));
     const ctrRefs = parseJsonArr<string>(head.counterexample_refs).filter(r => !refMatchesAnySet(r, withdrawnRefs));
     out.push({
@@ -261,7 +260,7 @@ async function loadDialecticSegments(
     `SELECT * FROM internal_consolidation_segments
       WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)
         AND status = 'active'
-        AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
+        AND ($3::timestamptz IS NULL OR updated_at <= $3::timestamptz)
       ORDER BY window_start_utc DESC
       LIMIT 60`,
     [scope.sourceId, scope.scopeTag, knownAsOf ? knownAsOf.toISOString() : null],
@@ -292,6 +291,7 @@ async function loadDialecticPeers(
   engine: BrainEngine,
   scope: NormalizedScope,
   knownAsOf: Date | null,
+  withdrawnRefs: ReadonlySet<string>,
 ): Promise<Array<Record<string, unknown>>> {
   const rows = await engine.executeRaw<Record<string, unknown>>(
     `SELECT * FROM internal_peer_profiles WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2) ORDER BY updated_at DESC LIMIT 20`,
@@ -316,7 +316,8 @@ async function loadDialecticPeers(
         summary: String(v.summary ?? ''),
         red_lines: parseJsonArr<string>(v.red_lines),
         collaboration_agreements: parseJsonArr<string>(v.collaboration_agreements),
-        supporting_refs: parseJsonArr<string>(v.supporting_refs),
+        supporting_refs: parseJsonArr<string>(v.supporting_refs).filter(r => !refMatchesAnySet(r, withdrawnRefs)),
+        counterexample_refs: parseJsonArr<string>(v.counterexample_refs).filter(r => !refMatchesAnySet(r, withdrawnRefs)),
         version: Number(v.version ?? 1),
         stale: false,
       });
@@ -329,7 +330,8 @@ async function loadDialecticPeers(
         summary: String(p.summary ?? ''),
         red_lines: parseJsonArr<string>(p.red_lines),
         collaboration_agreements: parseJsonArr<string>(p.collaboration_agreements),
-        supporting_refs: parseJsonArr<string>(p.supporting_refs),
+        supporting_refs: parseJsonArr<string>(p.supporting_refs).filter(r => !refMatchesAnySet(r, withdrawnRefs)),
+        counterexample_refs: parseJsonArr<string>(p.counterexample_refs).filter(r => !refMatchesAnySet(r, withdrawnRefs)),
         version: Number(p.version ?? 1),
         stale: p.stale === true,
       });
@@ -413,7 +415,7 @@ export async function handleMemoryDialectic(
   const segments = await loadDialecticSegments(
     deps.engine, scope, knownAsOf, windowSinceUtc, windowUntilUtc, semanticQuery, topic, withdrawnFactIds, withdrawnSlugs,
   );
-  const peerProfiles = body.include_peers === false ? [] : await loadDialecticPeers(deps.engine, scope, knownAsOf);
+  const peerProfiles = body.include_peers === false ? [] : await loadDialecticPeers(deps.engine, scope, knownAsOf, withdrawnRefs);
 
   const citationsMap = new Map<string, DialecticCitation>();
   const addCitation = (c: DialecticCitation) => { if (!citationsMap.has(c.ref)) citationsMap.set(c.ref, c); };
