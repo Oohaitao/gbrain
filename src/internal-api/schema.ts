@@ -176,6 +176,106 @@ const INTERNAL_COGNITIVE_DDL: readonly string[] = [
     PRIMARY KEY (source_id, request_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_internal_noop_receipts_scope ON internal_noop_receipts (source_id, scope_tag)`,
+
+  // Phase 3: Retrieval utility closed-loop & lifecycle state
+  `CREATE TABLE IF NOT EXISTS internal_utility_events (
+    source_id TEXT NOT NULL,
+    scope_tag TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    fact_id BIGINT NOT NULL,
+    event_type TEXT NOT NULL CHECK (event_type IN ('shown','cited','refuted','independent_verified')),
+    work_id TEXT,
+    window_start TIMESTAMPTZ,
+    window_end TIMESTAMPTZ,
+    evidence_ref TEXT,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, scope_tag, task_id, fact_id, event_type)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_utility_events_fact ON internal_utility_events (source_id, scope_tag, fact_id, event_type)`,
+
+  `CREATE TABLE IF NOT EXISTS internal_memory_utility (
+    source_id TEXT NOT NULL,
+    scope_tag TEXT NOT NULL,
+    fact_id BIGINT NOT NULL,
+    shown_count INTEGER NOT NULL DEFAULT 0,
+    cited_count INTEGER NOT NULL DEFAULT 0,
+    refuted_count INTEGER NOT NULL DEFAULT 0,
+    independent_verified_count INTEGER NOT NULL DEFAULT 0,
+    last_shown_at TIMESTAMPTZ,
+    last_cited_at TIMESTAMPTZ,
+    last_refuted_at TIMESTAMPTZ,
+    lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_state IN ('active','cold_archived')),
+    cold_reason TEXT,
+    cold_archived_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, scope_tag, fact_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_memory_utility_scope ON internal_memory_utility (source_id, scope_tag, lifecycle_state)`,
+
+  // Phase 3: Deterministic pre-consolidation triage log
+  `CREATE TABLE IF NOT EXISTS internal_triage_log (
+    source_id TEXT NOT NULL,
+    scope_tag TEXT NOT NULL,
+    fact_id BIGINT NOT NULL,
+    triage_decision TEXT NOT NULL CHECK (triage_decision IN ('keep','whitelist_bypass','cold_archived','skipped')),
+    reason TEXT NOT NULL,
+    triaged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, scope_tag, fact_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_triage_log_scope ON internal_triage_log (source_id, scope_tag, triage_decision)`,
+
+  // Phase 3: Symmetric peer / owner / self representation
+  `CREATE TABLE IF NOT EXISTS internal_peer_profiles (
+    id UUID PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    scope_tag TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    peer_role TEXT NOT NULL CHECK (peer_role IN ('owner','self','peer')),
+    visibility TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    preferences JSONB NOT NULL DEFAULT '[]'::jsonb,
+    red_lines JSONB NOT NULL DEFAULT '[]'::jsonb,
+    capabilities JSONB NOT NULL DEFAULT '[]'::jsonb,
+    weaknesses JSONB NOT NULL DEFAULT '[]'::jsonb,
+    collaboration_agreements JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reliability_evidence JSONB NOT NULL DEFAULT '[]'::jsonb,
+    invalidation_conditions JSONB NOT NULL DEFAULT '[]'::jsonb,
+    supporting_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    counterexample_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    version INTEGER NOT NULL DEFAULT 1,
+    stale BOOLEAN NOT NULL DEFAULT false,
+    stale_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (source_id, scope_tag, peer_role, peer_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_peer_profiles_scope ON internal_peer_profiles (source_id, scope_tag, peer_role, updated_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS internal_peer_profile_versions (
+    id BIGSERIAL PRIMARY KEY,
+    profile_id UUID NOT NULL REFERENCES internal_peer_profiles(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL,
+    scope_tag TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    peer_role TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    preferences JSONB NOT NULL DEFAULT '[]'::jsonb,
+    red_lines JSONB NOT NULL DEFAULT '[]'::jsonb,
+    capabilities JSONB NOT NULL DEFAULT '[]'::jsonb,
+    weaknesses JSONB NOT NULL DEFAULT '[]'::jsonb,
+    collaboration_agreements JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reliability_evidence JSONB NOT NULL DEFAULT '[]'::jsonb,
+    invalidation_conditions JSONB NOT NULL DEFAULT '[]'::jsonb,
+    supporting_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    counterexample_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    trigger_event TEXT NOT NULL DEFAULT '',
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_internal_peer_profile_versions_profile ON internal_peer_profile_versions (profile_id, version DESC)`,
 ];
 
 const initialized = new WeakMap<BrainEngine, Promise<void>>();

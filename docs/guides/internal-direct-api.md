@@ -60,13 +60,21 @@ Every memory, page, belief, and withdrawal call must include an explicit `scope`
 | `POST /internal/v1/mental-models/get` | Phase 2 subject+topic mental model lookup (with optional version history) |
 | `POST /internal/v1/mental-models/list` | Phase 2 scoped mental model listing (`stale_only`, `q`, pagination) |
 | `POST /internal/v1/mental-models/refresh` | Phase 2 mental model refresh preserving `prior_view`, `causal_links`, `supporting_refs`, `counterexample_refs`, `validity_boundary`, `invalidation_conditions`, and immutable version history |
-| `POST /internal/v1/consolidation/run` | Phase 2 five-scale (`day`/`week`/`month`/`quarter`/`year`) incremental consolidation with timezone watermarks (`Asia/Shanghai`), zero-LLM empty windows, surgical per-segment keys, and authority preservation |
-| `POST /internal/v1/consolidation/status` | Phase 2 consolidation watermarks, segments, and authority whitelist counts |
+| `POST /internal/v1/consolidation/run` | Phase 2 five-scale (`day`/`week`/`month`/`quarter`/`year`) incremental consolidation with pre-consolidation deterministic triage, timezone watermarks (`Asia/Shanghai`), zero-LLM empty windows, surgical per-segment keys, and authority preservation |
+| `POST /internal/v1/consolidation/status` | Phase 2 consolidation watermarks, segments, authority whitelist counts, and Phase 3 `triage_summary` |
+| `POST /internal/v1/memories/utility/report` | Phase 3 idempotent batch utility feedback (`shown` \| `cited` \| `refuted` \| `independent_verified`) with 5D ownership verification, overlapping-window rejection, non-destructive `cold_archived` lifecycle, and permanent whitelist immunity |
+| `POST /internal/v1/memories/utility/stats` | Phase 3 per-fact utility metrics, computed `utility_weight`, and cold-archive distribution within caller scope |
+| `POST /internal/v1/consolidation/triage` | Phase 3 standalone deterministic zero-LLM pre-consolidation triage (`keep` / `whitelist_bypass` / `cold_archived` / `skipped`) |
+| `POST /internal/v1/peers/profile/upsert` | Phase 3 symmetric `owner` / `self` / `peer` profile upsert with self-attribution guard, 5D evidence ref verification, and immutable version history |
+| `POST /internal/v1/peers/profile/get` | Phase 3 symmetric peer profile lookup (A↔B bidirectional, optional `include_history` and `known_as_of`) |
+| `POST /internal/v1/peers/profile/list` | Phase 3 scoped peer profile listing (`peer_role`, `stale_only`, pagination) |
+| `POST /internal/v1/memories/dialectic` | Phase 3 on-demand zero-LLM dialectic synthesis with `evolution_timeline`, `supporting_evidence`, `counterexamples`, `open_uncertainties`, verifiable `citations`, strict withdrawn exclusion, and `known_as_of` zero future leakage |
 
-## Phase 2 Sidecar Schema (Additive & Idempotent)
+## Phase 2 & Phase 3 Sidecar Schema (Additive & Idempotent)
 
 Created via `CREATE TABLE IF NOT EXISTS` (zero alteration to managed-writer-guarded tables):
-- `internal_memory_meta`, `internal_temporal_edges`, `internal_mental_models`, `internal_mental_model_versions`, `internal_consolidation_watermarks`, `internal_consolidation_segments`.
+- **Phase 2**: `internal_memory_meta`, `internal_temporal_edges`, `internal_mental_models`, `internal_mental_model_versions`, `internal_consolidation_watermarks`, `internal_consolidation_segments`, `internal_withdrawn_pages`, `internal_noop_receipts`.
+- **Phase 3**: `internal_utility_events`, `internal_memory_utility`, `internal_triage_log`, `internal_peer_profiles`, `internal_peer_profile_versions`.
 
 ## Enabling & Rollback
 

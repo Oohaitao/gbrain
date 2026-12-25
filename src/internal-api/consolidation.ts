@@ -25,10 +25,12 @@ import { validateScope } from './scope.ts';
 import { loadScopedFactsBiTemporal, parseOptionalIso, type ProjectedBiTemporalFact } from './bitemporal.ts';
 import { tokenOverlapScore } from './reconcile.ts';
 import { calendarWindowForTimestamp, DEFAULT_TIMEZONE, validateTimezone } from './temporal-zh.ts';
+import { loadTriageSummary, runDeterministicTriage } from './triage.ts';
 import {
   CONSOLIDATION_SCALES,
   type ConsolidationScale,
   type ConsolidationSegmentRecord,
+  type TriageSummary,
 } from './types.ts';
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -161,6 +163,84 @@ function parseExplicitParts(raw: unknown): ExplicitPartInput[] {
   return out;
 }
 
+type CandidateSeg = {
+  windowKey: string;
+  windowStartUtc: string;
+  windowEndUtc: string;
+  segmentKey: string;
+  summaryText: string;
+  facts: ProjectedBiTemporalFact[];
+  primarySlugs: string[];
+};
+
+function buildScaleCandidateSegments(
+  scale: ConsolidationScale,
+  scaleParts: ExplicitPartInput[],
+  eligible: ProjectedBiTemporalFact[],
+  primaryById: ReadonlyMap<string, ProjectedBiTemporalFact>,
+  timezone: string,
+  nowDate: Date,
+  onlyClosed: boolean,
+): CandidateSeg[] {
+  const toWrite: CandidateSeg[] = [];
+  if (scaleParts.length > 0) {
+    for (const part of scaleParts) {
+      const partFacts: ProjectedBiTemporalFact[] = [];
+      for (const fid of part.fact_ids) {
+        const found = primaryById.get(fid);
+        if (!found) {
+          throw opError('scope_denied', `Consolidation part references fact:${fid} outside caller scope or inactive.`, 'Reference only active primary facts inside caller scope.');
+        }
+        partFacts.push(found);
+      }
+      const refTs = new Date(partFacts[0]!.valid_from ?? partFacts[0]!.created_at);
+      const w = calendarWindowForTimestamp(refTs, scale, timezone);
+      const primaryIds = [...new Set(partFacts.map(f => f.fact_id))].sort();
+      const segKey = part.segment_key ?? `seg-${sha256Short(`${part.window_key}:${primaryIds.join(',')}`)}`;
+      toWrite.push({
+        windowKey: part.window_key,
+        windowStartUtc: w.windowStartUtc,
+        windowEndUtc: w.windowEndUtc,
+        segmentKey: segKey,
+        summaryText: part.summary,
+        facts: partFacts,
+        primarySlugs: [...new Set([...(part.slugs ?? []), ...partFacts.map(f => f.source_markdown_slug).filter((s): s is string => Boolean(s))])].sort(),
+      });
+    }
+    return toWrite;
+  }
+
+  const byWindow = new Map<string, { meta: ReturnType<typeof calendarWindowForTimestamp>; facts: ProjectedBiTemporalFact[] }>();
+  for (const f of eligible) {
+    const ts = new Date(f.valid_from ?? f.created_at);
+    const w = calendarWindowForTimestamp(ts, scale, timezone);
+    if (onlyClosed && Date.parse(w.windowEndUtc) > nowDate.getTime()) continue;
+    const bucket = byWindow.get(w.windowKey) ?? { meta: w, facts: [] };
+    bucket.facts.push(f);
+    byWindow.set(w.windowKey, bucket);
+  }
+  for (const [windowKey, bucket] of byWindow) {
+    for (const cluster of clusterFactsByTopic(bucket.facts)) {
+      const primaryIds = [...new Set(cluster.map(f => f.fact_id))].sort();
+      const segKey = `seg-${sha256Short(`${windowKey}:${primaryIds.join(',')}`)}`;
+      const summaryLines = cluster.map(f =>
+        `${f.authority_tier === 'whitelist_non_decaying' ? '[AUTHORITY] ' : ''}${f.is_counterexample ? '[COUNTEREXAMPLE] ' : ''}${f.fact.slice(0, 180)}`,
+      );
+      const primarySlugs = [...new Set(cluster.map(f => f.source_markdown_slug).filter((s): s is string => Boolean(s)))].sort();
+      toWrite.push({
+        windowKey,
+        windowStartUtc: bucket.meta.windowStartUtc,
+        windowEndUtc: bucket.meta.windowEndUtc,
+        segmentKey: segKey,
+        summaryText: `[${windowKey}] ${summaryLines.join(' ; ')}`,
+        facts: cluster,
+        primarySlugs,
+      });
+    }
+  }
+  return toWrite;
+}
+
 export async function handleConsolidationRun(
   deps: { engine: BrainEngine },
   body: Record<string, unknown>,
@@ -176,7 +256,7 @@ export async function handleConsolidationRun(
 
   // Load existing watermarks strictly for caller scope.
   const wmRows = await deps.engine.executeRaw<Record<string, unknown>>(
-    `SELECT * FROM internal_consolidation_watermarks WHERE source_id = $1 AND scope_tag = $2`,
+    `SELECT * FROM internal_consolidation_watermarks WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)`,
     [scope.sourceId, scope.scopeTag],
   );
   const watermarkByScale = new Map<ConsolidationScale, { lastFactId: number; lastWindowKey: string | null }>();
@@ -192,10 +272,27 @@ export async function handleConsolidationRun(
     asOf: null,
     knownAsOf: null,
     includeInvalidated: false,
+    includeCold: true,
     limit: 500,
   });
   const primaryFacts = allFacts.filter(f => f.meta_json.is_consolidation_summary !== true);
   const primaryById = new Map(primaryFacts.map(f => [f.fact_id, f]));
+
+  // Pre-consolidation deterministic triage (zero-LLM): filter idle patrol/wait/scan noise
+  // before entering five-scale consolidation summaries while keeping all whitelist & key facts.
+  let triageSummary: TriageSummary | null = null;
+  const blockedByTriage = new Set<string>();
+  if (explicitParts.length === 0 && body.skip_triage !== true) {
+    const minWm = Math.min(...scales.map(s => watermarkByScale.get(s)?.lastFactId ?? 0));
+    const toTriage = primaryFacts.filter(
+      f => Number(f.fact_id) > minWm && Date.parse(f.valid_from ?? f.created_at) <= nowDate.getTime(),
+    );
+    if (toTriage.length > 0) {
+      triageSummary = await runDeterministicTriage(deps.engine, scope, toTriage, { dryRun });
+      for (const id of triageSummary.cold_archived_ids) blockedByTriage.add(id);
+      for (const id of triageSummary.skipped_ids) blockedByTriage.add(id);
+    }
+  }
 
   const writtenSegments: ConsolidationSegmentRecord[] = [];
   const scalesRun: ConsolidationScale[] = [];
@@ -228,83 +325,36 @@ export async function handleConsolidationRun(
     const scaleParts = explicitParts.filter(p => p.scale === scale);
 
     // Filter primary facts strictly above watermark and up to `nowDate`.
-    const eligible = primaryFacts
+    const rawEligible = primaryFacts
       .filter(f => Number(f.fact_id) > wm.lastFactId && Date.parse(f.valid_from ?? f.created_at) <= nowDate.getTime())
       .sort((a, b) => Number(a.fact_id) - Number(b.fact_id));
+    const eligible = rawEligible.filter(f => !blockedByTriage.has(f.fact_id));
 
-    if (eligible.length === 0 && scaleParts.length === 0) continue;
-
-    type CandidateSeg = {
-      windowKey: string;
-      windowStartUtc: string;
-      windowEndUtc: string;
-      segmentKey: string;
-      summaryText: string;
-      facts: ProjectedBiTemporalFact[];
-      primarySlugs: string[];
-    };
-    const toWrite: CandidateSeg[] = [];
-
-    if (scaleParts.length > 0) {
-      for (const part of scaleParts) {
-        const partFacts: ProjectedBiTemporalFact[] = [];
-        for (const fid of part.fact_ids) {
-          const found = primaryById.get(fid);
-          if (!found) {
-            throw opError('scope_denied', `Consolidation part references fact:${fid} outside caller scope or inactive.`, 'Reference only active primary facts inside caller scope.');
-          }
-          partFacts.push(found);
-        }
-        const refTs = new Date(partFacts[0]!.valid_from ?? partFacts[0]!.created_at);
-        const w = calendarWindowForTimestamp(refTs, scale, timezone);
-        const primaryIds = [...new Set(partFacts.map(f => f.fact_id))].sort();
-        const segKey = part.segment_key ?? `seg-${sha256Short(`${part.window_key}:${primaryIds.join(',')}`)}`;
-        toWrite.push({
-          windowKey: part.window_key,
-          windowStartUtc: w.windowStartUtc,
-          windowEndUtc: w.windowEndUtc,
-          segmentKey: segKey,
-          summaryText: part.summary,
-          facts: partFacts,
-          primarySlugs: [...new Set([...(part.slugs ?? []), ...partFacts.map(f => f.source_markdown_slug).filter((s): s is string => Boolean(s))])].sort(),
-        });
-      }
-    } else {
-      const byWindow = new Map<string, { meta: ReturnType<typeof calendarWindowForTimestamp>; facts: ProjectedBiTemporalFact[] }>();
-      for (const f of eligible) {
-        const ts = new Date(f.valid_from ?? f.created_at);
-        const w = calendarWindowForTimestamp(ts, scale, timezone);
-        if (onlyClosed && Date.parse(w.windowEndUtc) > nowDate.getTime()) continue;
-        const bucket = byWindow.get(w.windowKey) ?? { meta: w, facts: [] };
-        bucket.facts.push(f);
-        byWindow.set(w.windowKey, bucket);
-      }
-      for (const [windowKey, bucket] of byWindow) {
-        const clusters = clusterFactsByTopic(bucket.facts);
-        for (const cluster of clusters) {
-          const primaryIds = [...new Set(cluster.map(f => f.fact_id))].sort();
-          const segKey = `seg-${sha256Short(`${windowKey}:${primaryIds.join(',')}`)}`;
-          const summaryLines = cluster.map(f =>
-            `${f.authority_tier === 'whitelist_non_decaying' ? '[AUTHORITY] ' : ''}${f.is_counterexample ? '[COUNTEREXAMPLE] ' : ''}${f.fact.slice(0, 180)}`,
+    // Advance watermark across filtered-out idle noise so repeat runs stay zero-work no-ops.
+    if (eligible.length === 0 && scaleParts.length === 0) {
+      if (!dryRun && rawEligible.length > 0) {
+        const skippedMaxId = Math.max(...rawEligible.map(f => Number(f.fact_id)));
+        if (skippedMaxId > wm.lastFactId) {
+          await deps.engine.executeRaw(
+            `INSERT INTO internal_consolidation_watermarks (
+               source_id, scope_tag, scale, timezone, last_window_key, last_fact_id, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, now())
+             ON CONFLICT (source_id, scope_tag, scale) DO UPDATE SET
+               last_fact_id = GREATEST(internal_consolidation_watermarks.last_fact_id, EXCLUDED.last_fact_id),
+               updated_at = now()`,
+            [scope.sourceId, scope.scopeTag, scale, timezone, wm.lastWindowKey, skippedMaxId],
           );
-          const primarySlugs = [...new Set(cluster.map(f => f.source_markdown_slug).filter((s): s is string => Boolean(s)))].sort();
-          toWrite.push({
-            windowKey,
-            windowStartUtc: bucket.meta.windowStartUtc,
-            windowEndUtc: bucket.meta.windowEndUtc,
-            segmentKey: segKey,
-            summaryText: `[${windowKey}] ${summaryLines.join(' ; ')}`,
-            facts: cluster,
-            primarySlugs,
-          });
         }
       }
+      continue;
     }
+
+    const toWrite = buildScaleCandidateSegments(scale, scaleParts, eligible, primaryById, timezone, nowDate, onlyClosed);
 
     if (toWrite.length === 0) continue;
     scalesRun.push(scale);
 
-    let maxFactId = wm.lastFactId;
+    let maxFactId = Math.max(wm.lastFactId, ...rawEligible.map(f => Number(f.fact_id)));
     let lastWindowKey = wm.lastWindowKey;
     let lastFactCreatedAt: string | null = null;
 
@@ -425,6 +475,7 @@ export async function handleConsolidationRun(
       scales_run: scalesRun,
       segments_written: writtenSegments.length,
       segments: writtenSegments,
+      ...(triageSummary ? { triage: triageSummary } : {}),
       watermarks: finalWatermarks.map(w => ({
         scale: String(w.scale),
         timezone: String(w.timezone),
@@ -453,7 +504,7 @@ export async function handleConsolidationStatus(
   const wmRows = await deps.engine.executeRaw<Record<string, unknown>>(
     `SELECT scale, timezone, last_window_key, last_fact_id, last_fact_created_at, updated_at
        FROM internal_consolidation_watermarks
-      WHERE source_id = $1 AND scope_tag = $2
+      WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)
         AND ($3::text IS NULL OR scale = $3::text)
       ORDER BY scale`,
     [scope.sourceId, scope.scopeTag, scaleFilter ?? null],
@@ -461,7 +512,7 @@ export async function handleConsolidationStatus(
 
   const segRows = await deps.engine.executeRaw<Record<string, unknown>>(
     `SELECT * FROM internal_consolidation_segments
-      WHERE source_id = $1 AND scope_tag = $2
+      WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)
         AND ($3::text IS NULL OR scale = $3::text)
         AND ($4::text IS NULL OR window_key = $4::text)
         AND ($5::text = 'all' OR status = $5::text)
@@ -475,16 +526,17 @@ export async function handleConsolidationStatus(
        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_n,
        COALESCE(SUM(CASE WHEN status = 'invalidated' THEN 1 ELSE 0 END), 0) AS inv_n
        FROM internal_consolidation_segments
-      WHERE source_id = $1 AND scope_tag = $2`,
+      WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)`,
     [scope.sourceId, scope.scopeTag],
   );
 
   const [authRow] = await deps.engine.executeRaw<{ n: number | string }>(
     `SELECT COUNT(*) AS n FROM internal_memory_meta
-      WHERE source_id = $1 AND scope_tag = $2
+      WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)
         AND authority_tier = 'whitelist_non_decaying' AND invalid_at IS NULL`,
     [scope.sourceId, scope.scopeTag],
   );
+  const triageSummary = await loadTriageSummary(deps.engine, scope);
 
   return {
     status: 200,
@@ -505,6 +557,7 @@ export async function handleConsolidationStatus(
       active_count: Number(countRow?.active_n ?? 0),
       invalidated_count: Number(countRow?.inv_n ?? 0),
       authority_whitelist_count: Number(authRow?.n ?? 0),
+      triage_summary: triageSummary,
     },
   };
 }

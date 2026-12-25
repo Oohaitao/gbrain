@@ -10,17 +10,21 @@
 import type { BrainEngine } from '../core/engine.ts';
 import { opError } from '../core/ops/contract.ts';
 import { factVisibleInScope, scopeTagEquals } from './scope.ts';
+import { computeUtilityWeight } from './utility.ts';
 import type {
   AuthorityCategory,
   AuthorityTier,
   CascadeWithdrawalSummary,
+  MemoryLifecycleState,
   NormalizedScope,
+  PeerRole,
 } from './types.ts';
 
 export interface BiTemporalQueryOpts {
   asOf: Date | null;
   knownAsOf: Date | null;
   includeInvalidated: boolean;
+  includeCold?: boolean;
   windowSinceUtc?: Date | null;
   windowUntilUtc?: Date | null;
   entity?: string | null;
@@ -48,6 +52,8 @@ export interface ProjectedBiTemporalFact {
   expired_at: string | null;
   superseded_by: string | null;
   is_invalidated: boolean;
+  is_withdrawn: boolean;
+  invalidated_by: string | null;
   trigger_cue: string | null;
   lesson_summary: string | null;
   evidence_strength: string;
@@ -58,6 +64,13 @@ export interface ProjectedBiTemporalFact {
   parent_slugs: string[];
   reconcile_action: string | null;
   superseded_ids: string[];
+  lifecycle_state: MemoryLifecycleState;
+  cold_reason: string | null;
+  shown_count: number;
+  cited_count: number;
+  refuted_count: number;
+  independent_verified_count: number;
+  utility_weight: number;
   meta_json: Record<string, unknown>;
 }
 
@@ -130,6 +143,12 @@ interface JoinedFactRow {
   meta_invalid_at: unknown;
   meta_invalidated_by: string | null;
   meta_json: unknown;
+  util_shown_count: number | string | null;
+  util_cited_count: number | string | null;
+  util_refuted_count: number | string | null;
+  util_independent_verified_count: number | string | null;
+  util_lifecycle_state: string | null;
+  util_cold_reason: string | null;
 }
 
 /**
@@ -166,11 +185,18 @@ export async function loadScopedFactsBiTemporal(
             m.valid_from AS meta_valid_from,
             m.invalid_at AS meta_invalid_at,
             m.invalidated_by AS meta_invalidated_by,
-            m.meta_json AS meta_json
+            m.meta_json AS meta_json,
+            u.shown_count AS util_shown_count,
+            u.cited_count AS util_cited_count,
+            u.refuted_count AS util_refuted_count,
+            u.independent_verified_count AS util_independent_verified_count,
+            u.lifecycle_state AS util_lifecycle_state,
+            u.cold_reason AS util_cold_reason
        FROM facts f
        LEFT JOIN internal_memory_meta m ON m.source_id = f.source_id AND m.fact_id = f.id
        LEFT JOIN facts sup ON sup.id = f.superseded_by
        LEFT JOIN internal_memory_meta sup_meta ON sup_meta.source_id = f.source_id AND sup_meta.fact_id = f.superseded_by
+       LEFT JOIN internal_memory_utility u ON u.source_id = f.source_id AND u.fact_id = f.id AND LOWER(u.scope_tag) = LOWER($5)
       WHERE f.source_id = $1
         AND ($2::text IS NULL OR LOWER(f.entity_slug) = LOWER($2::text))
         AND ($3::boolean = true OR f.visibility = 'world')
@@ -181,6 +207,7 @@ export async function loadScopedFactsBiTemporal(
       opts.entity ?? null,
       scope.visibility === 'private',
       Math.max(limit * 3, 300),
+      scope.scopeTag,
     ],
   );
 
@@ -255,6 +282,37 @@ export async function loadScopedFactsBiTemporal(
     if (opts.windowSinceUtc && eventTime.getTime() < opts.windowSinceUtc.getTime()) continue;
     if (opts.windowUntilUtc && eventTime.getTime() > opts.windowUntilUtc.getTime()) continue;
 
+    const authorityTier: AuthorityTier =
+      row.meta_authority_tier === 'whitelist_non_decaying' || Boolean(row.meta_authority_category) || row.kind === 'commitment'
+        ? 'whitelist_non_decaying'
+        : 'standard';
+    const shownCount = Number(row.util_shown_count ?? 0);
+    const citedCount = Number(row.util_cited_count ?? 0);
+    const refutedCount = Number(row.util_refuted_count ?? 0);
+    const verifiedCount = Number(row.util_independent_verified_count ?? 0);
+    const lifecycleState: MemoryLifecycleState = authorityTier === 'whitelist_non_decaying'
+      ? 'active'
+      : (row.util_lifecycle_state === 'cold_archived' ? 'cold_archived' : 'active');
+    const coldReason = authorityTier === 'whitelist_non_decaying'
+      ? null
+      : (typeof row.util_cold_reason === 'string' ? row.util_cold_reason : null);
+    if (lifecycleState === 'cold_archived' && !opts.includeCold && !opts.includeInvalidated) {
+      continue;
+    }
+
+    const invalidatedBy = typeof row.meta_invalidated_by === 'string' ? row.meta_invalidated_by : null;
+    const isWithdrawn = Boolean(
+      (invalidatedBy && (invalidatedBy.startsWith('withdrawn:') || invalidatedBy.startsWith('cascade:'))) ||
+      (effectiveExpiredAt !== null && effectiveSupersededBy === null),
+    );
+    const utilityWeight = computeUtilityWeight({
+      shown_count: shownCount,
+      cited_count: citedCount,
+      refuted_count: refutedCount,
+      independent_verified_count: verifiedCount,
+      authority_tier: authorityTier,
+    });
+
     const idStr = String(row.id);
     out.push({
       id: idStr,
@@ -277,16 +335,25 @@ export async function loadScopedFactsBiTemporal(
       expired_at: effectiveExpiredAt ? effectiveExpiredAt.toISOString() : null,
       superseded_by: effectiveSupersededBy,
       is_invalidated: isInvalidated,
+      is_withdrawn: isWithdrawn,
+      invalidated_by: invalidatedBy,
       trigger_cue: row.meta_trigger_cue,
       lesson_summary: row.meta_lesson_summary,
       evidence_strength: row.meta_evidence_strength ?? 'standard',
       is_counterexample: row.meta_is_counterexample === true,
-      authority_tier: row.meta_authority_tier === 'whitelist_non_decaying' ? 'whitelist_non_decaying' : 'standard',
+      authority_tier: authorityTier,
       authority_category: (row.meta_authority_category as AuthorityCategory | null) ?? null,
       parent_fact_ids: parseTextArr(row.meta_parent_fact_ids),
       parent_slugs: parseTextArr(row.meta_parent_slugs),
       reconcile_action: row.meta_reconcile_action,
       superseded_ids: parseTextArr(row.meta_superseded_ids),
+      lifecycle_state: lifecycleState,
+      cold_reason: coldReason,
+      shown_count: shownCount,
+      cited_count: citedCount,
+      refuted_count: refutedCount,
+      independent_verified_count: verifiedCount,
+      utility_weight: utilityWeight,
       meta_json: parseJsonObj(row.meta_json),
     });
 
@@ -529,7 +596,7 @@ export async function cascadeWithdrawDerived(
   }>(
     `SELECT id, topic, supporting_refs, counterexample_refs, causal_links
        FROM internal_mental_models
-      WHERE source_id = $1 AND scope_tag = $2`,
+      WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)`,
     [scope.sourceId, scope.scopeTag],
   );
   for (const m of modelRows) {
@@ -542,10 +609,42 @@ export async function cascadeWithdrawDerived(
       await engine.executeRaw(
         `UPDATE internal_mental_models
             SET stale = true, stale_reason = $3, updated_at = now()
-          WHERE id = $1::uuid AND source_id = $2 AND scope_tag = $4`,
+          WHERE id = $1::uuid AND source_id = $2 AND LOWER(scope_tag) = LOWER($4)`,
         [m.id, scope.sourceId, reason, scope.scopeTag],
       );
       affectedModels.push({ id: String(m.id), topic: m.topic, stale: true, reason });
+    }
+  }
+
+  // Mark affected symmetric peer profiles stale within the same `(source_id, scope_tag)`
+  const affectedPeerProfiles: NonNullable<CascadeWithdrawalSummary['peer_profiles']> = [];
+  const peerRows = await engine.executeRaw<{
+    id: string;
+    peer_role: PeerRole;
+    peer_id: string;
+    supporting_refs: unknown;
+    counterexample_refs: unknown;
+    reliability_evidence: unknown;
+  }>(
+    `SELECT id, peer_role, peer_id, supporting_refs, counterexample_refs, reliability_evidence
+       FROM internal_peer_profiles
+      WHERE source_id = $1 AND LOWER(scope_tag) = LOWER($2)`,
+    [scope.sourceId, scope.scopeTag],
+  );
+  for (const p of peerRows) {
+    if (
+      jsonRefsContainAny(p.supporting_refs, allRefs) ||
+      jsonRefsContainAny(p.counterexample_refs, allRefs) ||
+      jsonRefsContainAny(p.reliability_evidence, allRefs)
+    ) {
+      const reason = `source_withdrawn:${targetLabel}`;
+      await engine.executeRaw(
+        `UPDATE internal_peer_profiles
+            SET stale = true, stale_reason = $3, updated_at = now()
+          WHERE id = $1::uuid AND source_id = $2 AND LOWER(scope_tag) = LOWER($4)`,
+        [p.id, scope.sourceId, reason, scope.scopeTag],
+      );
+      affectedPeerProfiles.push({ id: String(p.id), peer_role: p.peer_role, peer_id: p.peer_id, stale: true, reason });
     }
   }
 
@@ -554,5 +653,6 @@ export async function cascadeWithdrawDerived(
     consolidation_segments: affectedSegments,
     mental_models: affectedModels,
     temporal_edges: affectedEdges,
+    peer_profiles: affectedPeerProfiles,
   };
 }

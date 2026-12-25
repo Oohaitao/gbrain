@@ -111,7 +111,7 @@ export function encodeScopeTag(domain: MemoryDomain, subjectId: string, accountI
     return `${SCOPE_TAG_PREFIX}account_private:${accountId ?? subjectId}`;
   }
   if (domain === 'peer_relation') {
-    const pair = [subjectId, peerId ?? ''].sort().join('|');
+    const pair = [subjectId.toLowerCase(), (peerId ?? '').toLowerCase()].sort().join('|');
     return `${SCOPE_TAG_PREFIX}peer_relation:${pair}`;
   }
   return `${SCOPE_TAG_PREFIX}${domain}:${subjectId}`;

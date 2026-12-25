@@ -44,6 +44,8 @@ import {
 import { parseTemporalIntent } from './temporal-zh.ts';
 import { handleMemoryExpand, handleMemoryIndex } from './disclosure.ts';
 import { markAffectedMentalModelsStale } from './mental-models.ts';
+import { loadUtilityMapForFacts } from './utility.ts';
+import type { DialecticSynthesizerFn } from './types.ts';
 import {
   agentPrivateRefMatchesSubject,
   assertWriteBoundary,
@@ -64,6 +66,7 @@ export interface InternalHandlerDeps {
   secretMode: InternalSecretMode;
   transport: { kind: InternalTransportKind; bind: string };
   skillsDir?: string;
+  dialecticSynthesizer?: DialecticSynthesizerFn;
   log: (line: string) => void;
 }
 
@@ -96,6 +99,10 @@ const CAPABILITIES = [
   'mental_models',
   'temporal.zh',
   'consolidation.five_scale',
+  'consolidation.triage',
+  'memories.utility',
+  'peers.profile',
+  'memories.dialectic',
   'pages.list',
   'pages.get',
   'pages.get.valid_time',
@@ -1143,6 +1150,37 @@ export async function handleMemoryWithdraw(
 // 5. Recall (facts + hybrid search + relational + CRAG + rerank + 5D filter)
 // ---------------------------------------------------------------------------
 
+function filterAndEnrichRecallFacts(
+  rawFacts: Record<string, unknown>[],
+  scope: NormalizedScope,
+  factMap: ReadonlyMap<number, DbFactMeta>,
+  pageVisMap: ReadonlyMap<string, DbPageMeta>,
+  utilityMap: ReadonlyMap<string, { lifecycle_state: string; authority_tier: string; shown_count: number; cited_count: number; refuted_count: number; independent_verified_count: number; utility_weight: number }>,
+  includeCold: boolean,
+): Record<string, unknown>[] {
+  return rawFacts
+    .filter(f => factRowVisibleInScope(scope, f, factMap, pageVisMap))
+    .filter(f => {
+      if (includeCold) return true;
+      const u = utilityMap.get(String(f.id ?? f.fact_id ?? ''));
+      if (!u) return true;
+      return u.authority_tier === 'whitelist_non_decaying' || u.lifecycle_state !== 'cold_archived';
+    })
+    .map(f => {
+      const u = utilityMap.get(String(f.id ?? f.fact_id ?? ''));
+      if (!u) return f;
+      return {
+        ...f,
+        lifecycle_state: u.lifecycle_state,
+        shown_count: u.shown_count,
+        cited_count: u.cited_count,
+        refuted_count: u.refuted_count,
+        independent_verified_count: u.independent_verified_count,
+        utility_weight: u.utility_weight,
+      };
+    });
+}
+
 export async function handleMemoryRecall(
   deps: InternalHandlerDeps,
   body: Record<string, unknown>,
@@ -1200,6 +1238,7 @@ export async function handleMemoryRecall(
       asOf,
       knownAsOf,
       includeInvalidated,
+      includeCold: body.include_cold === true,
       windowSinceUtc,
       windowUntilUtc,
       entity: entityParam ?? null,
@@ -1321,7 +1360,9 @@ export async function handleMemoryRecall(
   }
   const pageVisMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, recallSlugs);
 
-  const filteredFacts = rawFacts.filter(f => factRowVisibleInScope(scope, f, factMap, pageVisMap));
+  const utilityMap = await loadUtilityMapForFacts(deps.engine, scope, factIds);
+  const includeCold = body.include_cold === true || body.include_expired === true;
+  const filteredFacts = filterAndEnrichRecallFacts(rawFacts, scope, factMap, pageVisMap, utilityMap, includeCold);
 
   let filteredResults = rawResults.filter(r =>
     pageRowVisibleInScope(

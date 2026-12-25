@@ -102,6 +102,8 @@ export interface InternalServerOptions {
   maxBodyBytes?: number;
   /** Optional trusted server-side directory for active host skills (never accepted from request body). */
   skillsDir?: string;
+  /** Optional external synthesizer injected for on-demand dialectic recall. */
+  dialecticSynthesizer?: DialecticSynthesizerFn;
   /** Optional logger. */
   log?: (line: string) => void;
 }
@@ -221,4 +223,105 @@ export interface CascadeWithdrawalSummary {
   consolidation_segments: Array<{ id: string; scale: string; window_key: string; segment_key: string }>;
   mental_models: Array<{ id: string; topic: string; stale: true; reason: string }>;
   temporal_edges: string[];
+  peer_profiles?: Array<{ id: string; peer_role: PeerRole; peer_id: string; stale: true; reason: string }>;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3 Cognitive API Types (Utility, Triage, Symmetric Peers, Dialectic)
+// ---------------------------------------------------------------------------
+
+export const UTILITY_EVENT_TYPES = ['shown', 'cited', 'refuted', 'independent_verified'] as const;
+export type UtilityEventType = (typeof UTILITY_EVENT_TYPES)[number];
+
+export type MemoryLifecycleState = 'active' | 'cold_archived';
+
+export interface MemoryUtilityRecord {
+  fact_id: string;
+  shown_count: number;
+  cited_count: number;
+  refuted_count: number;
+  independent_verified_count: number;
+  last_shown_at: string | null;
+  last_cited_at: string | null;
+  last_refuted_at: string | null;
+  lifecycle_state: MemoryLifecycleState;
+  cold_reason: string | null;
+  cold_archived_at: string | null;
+  authority_tier: AuthorityTier;
+  utility_weight: number;
+  updated_at: string;
+}
+
+export const TRIAGE_DECISIONS = ['keep', 'whitelist_bypass', 'cold_archived', 'skipped'] as const;
+export type TriageDecision = (typeof TRIAGE_DECISIONS)[number];
+
+export interface TriageSummary {
+  llm_calls: 0;
+  kept_ids: string[];
+  whitelist_bypass_ids: string[];
+  cold_archived_ids: string[];
+  skipped_ids: string[];
+  reason_counts: Record<string, number>;
+  decisions: Array<{ fact_id: string; triage_decision: TriageDecision; reason: string }>;
+}
+
+export const PEER_ROLES = ['owner', 'self', 'peer'] as const;
+export type PeerRole = (typeof PEER_ROLES)[number];
+
+export interface PeerReliabilityEvidence {
+  ref: string;
+  outcome: 'supported' | 'refuted' | 'inconclusive';
+  note: string;
+  at?: string;
+}
+
+export interface PeerProfileRecord {
+  id: string;
+  source_id: string;
+  scope_tag: string;
+  domain: MemoryDomain;
+  subject_id: string;
+  authored_by: string;
+  peer_id: string;
+  peer_role: PeerRole;
+  visibility: MemoryVisibility;
+  summary: string;
+  preferences: string[];
+  red_lines: string[];
+  capabilities: string[];
+  weaknesses: string[];
+  collaboration_agreements: string[];
+  reliability_evidence: PeerReliabilityEvidence[];
+  invalidation_conditions: string[];
+  supporting_refs: string[];
+  counterexample_refs: string[];
+  version: number;
+  stale: boolean;
+  stale_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DialecticCitation {
+  ref: string;
+  kind: 'fact' | 'page' | 'model' | 'segment' | 'peer';
+  excerpt: string;
+  at?: string;
+}
+
+export interface DialecticEvolutionStep {
+  at: string;
+  stage: 'prior_view' | 'counterexample' | 'correction' | 'supersession' | 'current_view' | 'model_version';
+  summary: string;
+  refs: string[];
+}
+
+export type DialecticSynthesizerFn = (input: {
+  query: string;
+  scope: NormalizedScope;
+  evolutionTimeline: DialecticEvolutionStep[];
+  supportingEvidence: Array<Record<string, unknown>>;
+  counterexamples: Array<Record<string, unknown>>;
+  openUncertainties: string[];
+  citations: DialecticCitation[];
+}) => Promise<string>;

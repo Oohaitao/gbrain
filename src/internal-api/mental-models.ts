@@ -98,7 +98,7 @@ function normalizeCausalLinks(raw: unknown): MentalModelCausalLink[] {
  * or `page:<slug>`) all belong to caller's 5D scope. Prevents smuggling a
  * foreign subject's/account's fact or page into a mental model.
  */
-async function assertRefsWithinScope(engine: BrainEngine, scope: NormalizedScope, refs: string[]): Promise<void> {
+export async function assertRefsWithinScope(engine: BrainEngine, scope: NormalizedScope, refs: string[]): Promise<void> {
   if (refs.length === 0) return;
   const factIds: number[] = [];
   const pageSlugs: string[] = [];
@@ -152,13 +152,19 @@ async function assertRefsWithinScope(engine: BrainEngine, scope: NormalizedScope
 
   if (pageSlugs.length > 0) {
     const uniqueSlugs = [...new Set(pageSlugs)];
-    const rows = await engine.executeRaw<{ slug: string; frontmatter: unknown }>(
-      `SELECT slug, frontmatter FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL`,
+    const rows = await engine.executeRaw<{ slug: string; frontmatter: unknown; withdrawn_at: unknown }>(
+      `SELECT p.slug, p.frontmatter, wp.withdrawn_at
+         FROM pages p
+         LEFT JOIN internal_withdrawn_pages wp ON wp.source_id = p.source_id AND wp.slug = p.slug
+        WHERE p.source_id = $1 AND p.slug = ANY($2::text[]) AND p.deleted_at IS NULL`,
       [scope.sourceId, uniqueSlugs],
     );
     const bySlug = new Map(rows.map(r => [r.slug, r]));
     for (const slug of uniqueSlugs) {
       const row = bySlug.get(slug);
+      if (row && row.withdrawn_at !== null && row.withdrawn_at !== undefined) {
+        throw opError('scope_denied', `Referenced page:${slug} has been withdrawn.`, 'Reference only active pages within your declared 5D scope.');
+      }
       const fm = row?.frontmatter && typeof row.frontmatter === 'string'
         ? (() => { try { return JSON.parse(row.frontmatter as string); } catch { return null; } })()
         : (row?.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter as Record<string, unknown> : null);

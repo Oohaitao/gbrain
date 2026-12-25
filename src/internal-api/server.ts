@@ -35,6 +35,10 @@ import { ensureInternalCognitiveSchema } from './schema.ts';
 import { handleMemoryExpand, handleMemoryIndex } from './disclosure.ts';
 import { handleMentalModelGet, handleMentalModelList, handleMentalModelRefresh } from './mental-models.ts';
 import { handleConsolidationRun, handleConsolidationStatus } from './consolidation.ts';
+import { handleConsolidationTriage } from './triage.ts';
+import { handleUtilityReport, handleUtilityStats } from './utility.ts';
+import { handlePeerProfileGet, handlePeerProfileList, handlePeerProfileUpsert } from './peers.ts';
+import { handleMemoryDialectic } from './dialectic.ts';
 import {
   handleBeliefsHistory,
   handleFeedback,
@@ -432,6 +436,27 @@ export function createInternalApiRequestHandler(
           case '/internal/v1/consolidation/status':
             out = await handleConsolidationStatus(deps, body);
             break;
+          case '/internal/v1/consolidation/triage':
+            out = await handleConsolidationTriage(deps, body);
+            break;
+          case '/internal/v1/memories/utility/report':
+            out = await handleUtilityReport(deps, body);
+            break;
+          case '/internal/v1/memories/utility/stats':
+            out = await handleUtilityStats(deps, body);
+            break;
+          case '/internal/v1/peers/profile/upsert':
+            out = await handlePeerProfileUpsert(deps, body);
+            break;
+          case '/internal/v1/peers/profile/get':
+            out = await handlePeerProfileGet(deps, body);
+            break;
+          case '/internal/v1/peers/profile/list':
+            out = await handlePeerProfileList(deps, body);
+            break;
+          case '/internal/v1/memories/dialectic':
+            out = await handleMemoryDialectic(deps, body);
+            break;
           case '/internal/v1/pages/list':
             out = await handlePagesList(deps, body);
             break;
@@ -564,7 +589,15 @@ export async function startInternalApiServer(
   }
 
   const skillsDir = options.skillsDir ?? (process.env.GBRAIN_INTERNAL_SKILLS_DIR?.trim() || undefined);
-  const deps: InternalHandlerDeps = { engine, config, secretMode, transport, skillsDir, log };
+  const deps: InternalHandlerDeps = {
+    engine,
+    config,
+    secretMode,
+    transport,
+    skillsDir,
+    dialecticSynthesizer: options.dialecticSynthesizer,
+    log,
+  };
   const handler = createInternalApiRequestHandler(deps, {
     maxBodyBytes: options.maxBodyBytes,
     maxInflight: options.maxInflight,

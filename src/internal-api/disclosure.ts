@@ -438,6 +438,7 @@ export async function handleMemoryIndex(
     asOf,
     knownAsOf,
     includeInvalidated,
+    includeCold: body.include_cold === true,
     windowSinceUtc,
     windowUntilUtc,
     entity: nonEmptyString(body.entity) ?? null,
@@ -447,6 +448,8 @@ export async function handleMemoryIndex(
   // Score facts against cleaned semanticQuery (time words stripped).
   // Counterexample & authority pins apply ONLY when a candidate meets minimum relevance
   // so completely unrelated counterexamples never crowd out relevant items under tight budgets.
+  // Utility weight gently boosts verified/cited memories and demotes noisy zero-cited items
+  // while keeping authority_tier === 'whitelist_non_decaying' at a non-decaying floor.
   const qLower = semanticQuery.toLowerCase();
   const scoredFacts = scopedFacts.map(f => {
     const matchText = `${f.trigger_cue ?? ''} ${f.fact} ${f.entity_slug ?? ''}`;
@@ -456,7 +459,10 @@ export async function handleMemoryIndex(
     const strengthBoost = f.evidence_strength === 'independent' || f.evidence_strength === 'strong' ? 0.15 : 0;
     const counterBoost = f.is_counterexample && isRelevant ? 0.35 : 0;
     const authBoost = f.authority_tier === 'whitelist_non_decaying' && isRelevant ? 0.3 : 0;
-    const total = lexical + (directHit ? 0.15 : 0) + strengthBoost + counterBoost + authBoost;
+    const utilityDelta = f.authority_tier === 'whitelist_non_decaying'
+      ? Math.max(0, (f.utility_weight - 1.0) * 0.25)
+      : (f.utility_weight - 1.0) * 0.25;
+    const total = lexical + (directHit ? 0.15 : 0) + strengthBoost + counterBoost + authBoost + utilityDelta;
     return { fact: f, lexical, isRelevant, score: Math.round(total * 1000) / 1000 };
   });
 
@@ -491,6 +497,11 @@ export async function handleMemoryIndex(
     is_counterexample: boolean;
     authority_tier: string;
     is_invalidated: boolean;
+    lifecycle_state: string;
+    shown_count: number;
+    cited_count: number;
+    independent_verified_count: number;
+    utility_weight: number;
     estimated_tokens: number;
     score: number;
   };
@@ -511,6 +522,11 @@ export async function handleMemoryIndex(
       is_counterexample: f.is_counterexample,
       authority_tier: f.authority_tier,
       is_invalidated: f.is_invalidated,
+      lifecycle_state: f.lifecycle_state,
+      shown_count: f.shown_count,
+      cited_count: f.cited_count,
+      independent_verified_count: f.independent_verified_count,
+      utility_weight: f.utility_weight,
       estimated_tokens: 0,
       score,
     };
@@ -779,6 +795,7 @@ export async function handleMemoryExpand(
     asOf,
     knownAsOf,
     includeInvalidated: true, // Need full timeline to resolve supersession chains safely
+    includeCold: true, // Direct ID expansion always recovers cold-archived facts for verification
     limit: 500,
   });
   const factById = new Map<string, ProjectedBiTemporalFact>(allScopedFacts.map(f => [f.fact_id, f]));
