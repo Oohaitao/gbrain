@@ -24,47 +24,76 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
-  isLoopbackHost,
-  isLoopbackRemoteAddress,
+  checkPublicProxyHeaders,
+  isAllowedInternalBindHost,
+  isPrivateNetworkIp,
+  isPrivateNetworkRemoteAddress,
   resolveInternalServerConfig,
   startInternalApiServer,
   type InternalApiServerHandle,
 } from '../src/internal-api/server.ts';
 import { screenInternalWriteSecrets } from '../src/internal-api/scope.ts';
 
-describe('Internal Native Direct API — physical isolation & config', () => {
-  test('isLoopbackHost accepts only loopback hosts and rejects LAN/wildcard binds', () => {
-    expect(isLoopbackHost('127.0.0.1')).toBe(true);
-    expect(isLoopbackHost('::1')).toBe(true);
-    expect(isLoopbackHost('[::1]')).toBe(true);
-    expect(isLoopbackHost('localhost')).toBe(true);
-    expect(isLoopbackHost('LOCALHOST')).toBe(true);
+describe('Internal Native Direct API — private-network isolation & config', () => {
+  test('isAllowedInternalBindHost accepts wildcard, loopback, and private LAN IPs while refusing public IPs/domains', () => {
+    expect(isAllowedInternalBindHost('0.0.0.0')).toBe(true);
+    expect(isAllowedInternalBindHost('::')).toBe(true);
+    expect(isAllowedInternalBindHost('127.0.0.1')).toBe(true);
+    expect(isAllowedInternalBindHost('::1')).toBe(true);
+    expect(isAllowedInternalBindHost('[::1]')).toBe(true);
+    expect(isAllowedInternalBindHost('localhost')).toBe(true);
+    expect(isAllowedInternalBindHost('LOCALHOST')).toBe(true);
+    expect(isAllowedInternalBindHost('192.168.1.20')).toBe(true);
+    expect(isAllowedInternalBindHost('10.0.0.5')).toBe(true);
+    expect(isAllowedInternalBindHost('172.17.0.2')).toBe(true);
+    expect(isAllowedInternalBindHost('100.64.1.9')).toBe(true);
+    expect(isAllowedInternalBindHost('fd00::1')).toBe(true);
+    expect(isAllowedInternalBindHost('fe80::1')).toBe(true);
 
-    expect(isLoopbackHost('0.0.0.0')).toBe(false);
-    expect(isLoopbackHost('::')).toBe(false);
-    expect(isLoopbackHost('192.168.1.20')).toBe(false);
-    expect(isLoopbackHost('10.0.0.5')).toBe(false);
-    expect(isLoopbackHost('brain.example.com')).toBe(false);
+    expect(isAllowedInternalBindHost('8.8.8.8')).toBe(false);
+    expect(isAllowedInternalBindHost('203.0.113.5')).toBe(false);
+    expect(isAllowedInternalBindHost('172.32.0.1')).toBe(false);
+    expect(isAllowedInternalBindHost('100.128.0.1')).toBe(false);
+    expect(isAllowedInternalBindHost('2606:4700:4700::1111')).toBe(false);
+    expect(isAllowedInternalBindHost('brain.example.com')).toBe(false);
   });
 
-  test('isLoopbackRemoteAddress permits loopback peers and Unix sockets only', () => {
-    expect(isLoopbackRemoteAddress(undefined)).toBe(true);
-    expect(isLoopbackRemoteAddress('127.0.0.1')).toBe(true);
-    expect(isLoopbackRemoteAddress('::1')).toBe(true);
-    expect(isLoopbackRemoteAddress('::ffff:127.0.0.1')).toBe(true);
-    expect(isLoopbackRemoteAddress('192.168.1.99')).toBe(false);
-    expect(isLoopbackRemoteAddress('::ffff:10.0.0.2')).toBe(false);
+  test('isPrivateNetworkIp & isPrivateNetworkRemoteAddress allow LAN/loopback/CGNAT/ULA/IPv4-mapped and reject public peers', () => {
+    expect(isPrivateNetworkRemoteAddress(undefined)).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('127.0.0.1')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('::1')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('192.168.1.99')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('::ffff:10.0.0.2')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('::ffff:172.18.0.3')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('100.100.1.5')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('fc00::10')).toBe(true);
+    expect(isPrivateNetworkRemoteAddress('fe80::abcd%eth0')).toBe(true);
+
+    expect(isPrivateNetworkIp('8.8.8.8')).toBe(false);
+    expect(isPrivateNetworkIp('1.1.1.1')).toBe(false);
+    expect(isPrivateNetworkRemoteAddress('203.0.113.42')).toBe(false);
+    expect(isPrivateNetworkRemoteAddress('::ffff:8.8.8.8')).toBe(false);
+    expect(isPrivateNetworkRemoteAddress('2606:4700:4700::1111')).toBe(false);
+  });
+
+  test('checkPublicProxyHeaders rejects Cloudflare/CDN headers and public X-Forwarded-For chains', () => {
+    expect(checkPublicProxyHeaders({})).toBeNull();
+    expect(checkPublicProxyHeaders({ 'x-forwarded-for': '192.168.1.20, 172.17.0.1' })).toBeNull();
+    expect(checkPublicProxyHeaders({ 'cf-connecting-ip': '198.51.100.10' })).toContain('cf_connecting_ip');
+    expect(checkPublicProxyHeaders({ 'true-client-ip': '198.51.100.10' })).toContain('true_client_ip');
+    expect(checkPublicProxyHeaders({ 'x-forwarded-for': '192.168.1.20, 8.8.8.8' })).toContain('x_forwarded_for');
   });
 
   test('resolveInternalServerConfig returns null when disabled and parses flags/env cleanly', () => {
     expect(resolveInternalServerConfig([], {})).toBeNull();
     expect(resolveInternalServerConfig(['--internal-port', '30083'], {})).toMatchObject({
       port: 30083,
-      bind: '127.0.0.1',
+      bind: '0.0.0.0',
     });
-    expect(resolveInternalServerConfig([], { GBRAIN_INTERNAL_PORT: '30083', GBRAIN_INTERNAL_BIND: 'localhost' })).toMatchObject({
+    expect(resolveInternalServerConfig([], { GBRAIN_INTERNAL_PORT: '30083', GBRAIN_INTERNAL_BIND: '192.168.1.50' })).toMatchObject({
       port: 30083,
-      bind: 'localhost',
+      bind: '192.168.1.50',
     });
     expect(resolveInternalServerConfig(['--internal-socket', '/tmp/gbrain-internal.sock'], {})).toMatchObject({
       socketPath: '/tmp/gbrain-internal.sock',
@@ -89,10 +118,10 @@ describe('Internal Native Direct API — end-to-end on isolated PGLite', () => {
   let handle: InternalApiServerHandle;
   let baseUrl: string;
 
-  async function req(method: 'GET' | 'POST', path: string, body?: unknown) {
+  async function req(method: 'GET' | 'POST', path: string, body?: unknown, extraHeaders?: Record<string, string>) {
     const res = await fetch(`${baseUrl}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', 'X-Gbrain-Internal-Caller': 'test-suite' },
+      headers: { 'Content-Type': 'application/json', 'X-Gbrain-Internal-Caller': 'test-suite', ...extraHeaders },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     return { status: res.status, json: (await res.json()) as Record<string, any> };
@@ -108,13 +137,14 @@ describe('Internal Native Direct API — end-to-end on isolated PGLite', () => {
       `INSERT INTO sources (id, name, local_path) VALUES ('default', 'default', NULL) ON CONFLICT (id) DO NOTHING`,
     );
 
-    // Non-loopback bind MUST be refused before listening.
+    // Public IP bind MUST be refused before listening.
     await expect(
-      startInternalApiServer(engine, { bind: '0.0.0.0', port: 0, log: () => {} }),
-    ).rejects.toThrow(/non-loopback/i);
+      startInternalApiServer(engine, { bind: '203.0.113.5', port: 0, log: () => {} }),
+    ).rejects.toThrow(/public|non-private/i);
 
+    // 0.0.0.0 bind is permitted for Docker bridge / LAN reachability while inbound checks block public peers.
     handle = await startInternalApiServer(engine, {
-      bind: '127.0.0.1',
+      bind: '0.0.0.0',
       port: 0,
       secretMode: 'redact',
       maxRequestsPerMinute: 200,
@@ -129,16 +159,32 @@ describe('Internal Native Direct API — end-to-end on isolated PGLite', () => {
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  test('GET /internal/v1/health reports DB ok, capabilities, and loopback transport with no OAuth', async () => {
+  test('GET /internal/v1/health reports DB ok, capabilities, private_tcp transport, and blocks public proxy headers', async () => {
     const res = await req('GET', '/internal/v1/health');
     expect(res.status).toBe(200);
     expect(res.json.ok).toBe(true);
     expect(res.json.api_version).toBe(1);
     expect(res.json.database.ok).toBe(true);
-    expect(res.json.transport.kind).toBe('loopback_tcp');
+    expect(res.json.transport.kind).toBe('private_tcp');
     expect(res.json.capabilities).toContain('withdraw.private');
     expect(res.json.capabilities).toContain('recall.crag');
     expect(res.json.capabilities).toContain('recall.relational');
+
+    // Private X-Forwarded-For is allowed; public proxy headers are hard-blocked (403 private_network_only).
+    const okLanXff = await req('GET', '/internal/v1/health', undefined, { 'X-Forwarded-For': '192.168.1.50' });
+    expect(okLanXff.status).toBe(200);
+
+    const badCf = await req('GET', '/internal/v1/health', undefined, { 'CF-Connecting-IP': '198.51.100.2' });
+    expect(badCf.status).toBe(403);
+    expect(badCf.json.code).toBe('private_network_only');
+
+    const badTrueClient = await req('GET', '/internal/v1/health', undefined, { 'True-Client-IP': '198.51.100.3' });
+    expect(badTrueClient.status).toBe(403);
+    expect(badTrueClient.json.code).toBe('private_network_only');
+
+    const badPubXff = await req('GET', '/internal/v1/health', undefined, { 'X-Forwarded-For': '192.168.1.10, 8.8.8.8' });
+    expect(badPubXff.status).toBe(403);
+    expect(badPubXff.json.code).toBe('private_network_only');
   });
 
   test('enforces 5D scope validation fail-closed on missing or contradictory scope', async () => {
@@ -394,6 +440,200 @@ describe('Internal Native Direct API — end-to-end on isolated PGLite', () => {
     expect(beliefs.status).toBe(200);
     expect(beliefs.json.mode).toBe('events');
     expect(Array.isArray(beliefs.json.events)).toBe(true);
+  }, 30_000);
+
+  test('P0-1: legacy untagged account_private & agent_private anchor pages remain readable to owner while private doc writes persist visibility: private', async () => {
+    const acct71 = { subject_id: 'account-71', account_id: '71', domain: 'account_private', visibility: 'private' };
+    const acct72 = { subject_id: 'account-72', account_id: '72', domain: 'account_private', visibility: 'private' };
+    const chiefScope = { subject_id: 'chief', domain: 'agent_private', visibility: 'private' };
+    const otherAgent = { subject_id: 'other', domain: 'agent_private', visibility: 'private' };
+    const sharedScope = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+
+    // Simulate legacy anchor pages written without `visibility: private` in frontmatter.
+    await engine.putPage('alpha-adaptive-account-71', {
+      type: 'entity',
+      title: 'Alpha Adaptive Account 71',
+      frontmatter: { title: 'Alpha Adaptive Account 71', type: 'entity', tags: ['alpha-x', 'account-71'] },
+      compiled_truth: 'Legacy account 71 anchor body.',
+      timeline: '',
+      content_hash: 'legacy-anchor-71',
+    });
+    await engine.putPage('openmausbot-self-chief-0', {
+      type: 'entity',
+      title: 'Chief Self Anchor',
+      frontmatter: { title: 'Chief Self Anchor', type: 'entity' },
+      compiled_truth: 'Legacy chief self anchor body.',
+      timeline: '',
+      content_hash: 'legacy-anchor-chief',
+    });
+
+    // Owning scopes MUST be able to read their own legacy anchor pages (200).
+    const get71 = await req('POST', '/internal/v1/pages/get', { scope: acct71, slug: 'alpha-adaptive-account-71' });
+    expect(get71.status).toBe(200);
+    const getChief = await req('POST', '/internal/v1/pages/get', { scope: chiefScope, slug: 'openmausbot-self-chief-0' });
+    expect(getChief.status).toBe(200);
+
+    // Foreign accounts, foreign agents, and shared_knowledge MUST still get 403 scope_denied.
+    const get72On71 = await req('POST', '/internal/v1/pages/get', { scope: acct72, slug: 'alpha-adaptive-account-71' });
+    expect(get72On71.status).toBe(403);
+    expect(get72On71.json.code).toBe('scope_denied');
+
+    const getSharedOn71 = await req('POST', '/internal/v1/pages/get', { scope: sharedScope, slug: 'alpha-adaptive-account-71' });
+    expect(getSharedOn71.status).toBe(403);
+    expect(getSharedOn71.json.code).toBe('scope_denied');
+
+    const getOtherOnChief = await req('POST', '/internal/v1/pages/get', { scope: otherAgent, slug: 'openmausbot-self-chief-0' });
+    expect(getOtherOnChief.status).toBe(403);
+    expect(getOtherOnChief.json.code).toBe('scope_denied');
+
+    // New private document write via /memories/write MUST persist visibility: private in frontmatter automatically.
+    const wNewAnchor = await req('POST', '/internal/v1/memories/write', {
+      scope: acct72,
+      kind: 'document',
+      request_id: randomUUID(),
+      slug: 'alpha-adaptive-account-72',
+      content: `---\ntitle: Alpha Adaptive Account 72\ntype: entity\n---\n\nAccount 72 fresh anchor.\n`,
+    });
+    expect(wNewAnchor.status).toBe(200);
+    const rows = await engine.executeRaw<{ frontmatter: any }>(
+      `SELECT frontmatter FROM pages WHERE source_id = 'default' AND slug = 'alpha-adaptive-account-72' LIMIT 1`,
+    );
+    const fm = typeof rows[0]?.frontmatter === 'string' ? JSON.parse(rows[0].frontmatter) : rows[0]?.frontmatter;
+    expect(fm?.visibility).toBe('private');
+  }, 30_000);
+
+  test('P0-2: non-restricted private documents (notes/private-diary-*) never leak to shared_knowledge via search, recall, or pages', async () => {
+    const userPrivate = { subject_id: 'alice', domain: 'user_fact', visibility: 'private' };
+    const sharedScope = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+    const diarySlug = `notes/private-diary-${randomUUID().slice(0, 8)}`;
+    const uniquePhrase = 'quantum_kumquat_obsidian_7731';
+
+    const wDiary = await req('POST', '/internal/v1/memories/write', {
+      scope: userPrivate,
+      kind: 'document',
+      request_id: randomUUID(),
+      slug: diarySlug,
+      content: `---\ntitle: Alice Private Diary\ntype: note\nvisibility: private\n---\n\nPersonal secret phrase: ${uniquePhrase}.\n`,
+    });
+    expect(wDiary.status).toBe(200);
+
+    // Owner CAN read and search their private document.
+    const ownerGet = await req('POST', '/internal/v1/pages/get', { scope: userPrivate, slug: diarySlug });
+    expect(ownerGet.status).toBe(200);
+    const ownerSearch = await req('POST', '/internal/v1/memories/search', { scope: userPrivate, query: uniquePhrase, limit: 10 });
+    expect(ownerSearch.status).toBe(200);
+    expect(ownerSearch.json.results.some((r: any) => r.slug === diarySlug)).toBe(true);
+
+    // shared_knowledge MUST NOT see it in search, recall, pages/list, or pages/get!
+    const sharedSearch = await req('POST', '/internal/v1/memories/search', { scope: sharedScope, query: uniquePhrase, limit: 10 });
+    expect(sharedSearch.status).toBe(200);
+    expect(sharedSearch.json.results.some((r: any) => r.slug === diarySlug)).toBe(false);
+
+    const sharedRecall = await req('POST', '/internal/v1/memories/recall', { scope: sharedScope, query: uniquePhrase, limit: 10 });
+    expect(sharedRecall.status).toBe(200);
+    expect((sharedRecall.json.results ?? []).some((r: any) => r.slug === diarySlug)).toBe(false);
+
+    const sharedList = await req('POST', '/internal/v1/pages/list', { scope: sharedScope, slug_prefix: 'notes/private-diary-' });
+    expect(sharedList.status).toBe(200);
+    expect(sharedList.json.pages.some((p: any) => p.slug === diarySlug)).toBe(false);
+
+    const sharedGet = await req('POST', '/internal/v1/pages/get', { scope: sharedScope, slug: diarySlug });
+    expect(sharedGet.status).toBe(403);
+    expect(sharedGet.json.code).toBe('scope_denied');
+  }, 30_000);
+
+  test('P0-3: /internal/v1/ops/call enforces 5D pre-check and post-filter on delta, context_pack, and entity', async () => {
+    const sharedScope = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+
+    // delta MUST NOT leak alpha-adaptive-account-*, openmausbot-self-*, or notes/private-diary-* even if include_private=true is sent.
+    const deltaRes = await req('POST', '/internal/v1/ops/call', {
+      scope: sharedScope,
+      operation: 'delta',
+      arguments: { since: '2020-01-01T00:00:00Z', include_private: true },
+    });
+    expect(deltaRes.status).toBe(200);
+    const deltaPages: any[] = deltaRes.json.result?.pages ?? [];
+    const deltaText: string = String(deltaRes.json.result?.text ?? '');
+    expect(deltaPages.some(p => String(p.slug).startsWith('alpha-adaptive-account-'))).toBe(false);
+    expect(deltaPages.some(p => String(p.slug).startsWith('openmausbot-self-'))).toBe(false);
+    expect(deltaPages.some(p => String(p.slug).startsWith('notes/private-diary-'))).toBe(false);
+    expect(deltaText).not.toContain('alpha-adaptive-account-');
+    expect(deltaText).not.toContain('openmausbot-self-');
+    expect(deltaText).not.toContain('private-diary-');
+    expect(deltaText).not.toContain('quantum_kumquat_obsidian_7731');
+
+    // entity pre-check MUST block restricted private slugs for shared_knowledge.
+    const entityBlocked = await req('POST', '/internal/v1/ops/call', {
+      scope: sharedScope,
+      operation: 'entity',
+      arguments: { name: 'openmausbot-self-chief-0' },
+    });
+    expect(entityBlocked.status).toBe(403);
+    expect(entityBlocked.json.code).toBe('scope_denied');
+
+    // entity post-filter MUST hide non-restricted private pages from shared_knowledge.
+    const entityPrivateDoc = await req('POST', '/internal/v1/ops/call', {
+      scope: sharedScope,
+      operation: 'entity',
+      arguments: { name: 'Alice Private Diary' },
+    });
+    expect(entityPrivateDoc.status).toBe(200);
+    expect(entityPrivateDoc.json.result?.found).toBe(false);
+
+    // context_pack pre-check MUST block restricted private entities for shared_knowledge.
+    const packBlocked = await req('POST', '/internal/v1/ops/call', {
+      scope: sharedScope,
+      operation: 'context_pack',
+      arguments: { entities: ['alpha-adaptive-account-71'], include_private: true },
+    });
+    expect(packBlocked.status).toBe(403);
+    expect(packBlocked.json.code).toBe('scope_denied');
+
+    // context_pack post-filter MUST strip non-restricted private documents and private facts from shared_knowledge.
+    const packPrivateDoc = await req('POST', '/internal/v1/ops/call', {
+      scope: sharedScope,
+      operation: 'context_pack',
+      arguments: { entities: ['Alice Private Diary'], include_private: true },
+    });
+    expect(packPrivateDoc.status).toBe(200);
+    expect((packPrivateDoc.json.result?.cards ?? []).length).toBe(0);
+    expect(String(packPrivateDoc.json.result?.text ?? '')).not.toContain('quantum_kumquat_obsidian_7731');
+  }, 30_000);
+
+  test('P0-4: agent_private blocks cross-subject writes to foreign openmausbot-self-* entities', async () => {
+    const bot1Scope = { subject_id: 'bot-1', domain: 'agent_private', visibility: 'private' };
+
+    const crossWrite = await req('POST', '/internal/v1/memories/write', {
+      scope: bot1Scope,
+      request_id: randomUUID(),
+      entity: 'openmausbot-self-victim-0',
+      fact: 'Attempted cross-subject write',
+      provenance: 'omb-self/bot-1/test',
+    });
+    expect(crossWrite.status).toBe(403);
+    expect(crossWrite.json.code).toBe('scope_denied');
+
+    // Prefix-collision subject (bot-10 vs bot-1) MUST also be blocked.
+    const prefixCollision = await req('POST', '/internal/v1/memories/write', {
+      scope: bot1Scope,
+      request_id: randomUUID(),
+      entity: 'openmausbot-self-bot-10-0',
+      fact: 'Attempted prefix-collision write',
+      provenance: 'omb-self/bot-1/test',
+    });
+    expect(prefixCollision.status).toBe(403);
+    expect(prefixCollision.json.code).toBe('scope_denied');
+
+    // Own entity MUST succeed.
+    const ownWrite = await req('POST', '/internal/v1/memories/write', {
+      scope: bot1Scope,
+      request_id: randomUUID(),
+      entity: 'openmausbot-self-bot-1-0',
+      fact: 'Bot 1 own private memory',
+      provenance: 'omb-self/bot-1/test',
+    });
+    expect(ownWrite.status).toBe(200);
+    expect(ownWrite.json.write_status).toBe('committed');
   }, 30_000);
 
   test('protective runaway circuit breaker returns 429 on excessive burst from one caller', async () => {

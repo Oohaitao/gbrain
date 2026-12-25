@@ -5,14 +5,14 @@
  * Security invariants (never relaxed):
  *   1. Every request carries an explicit 5D scope (subject_id, domain, visibility).
  *   2. Domain <-> visibility policy is fail-closed:
- *      - agent_private   -> visibility MUST be 'private'
- *      - account_private -> visibility MUST be 'private' + account_id required
+ *      - agent_private    -> visibility MUST be 'private', strict subject ownership
+ *      - account_private  -> visibility MUST be 'private' + strict account ownership
  *      - shared_knowledge -> visibility MUST be 'world' (never reads/writes private or restricted slugs)
- *      - peer_relation   -> peer_id required
- *      - user_fact       -> 'private' or 'world'
+ *      - peer_relation    -> peer_id required
+ *      - user_fact        -> 'private' or 'world' (private docs isolated from shared & foreign subjects)
  *   3. Secret scanning runs on EVERY internal write (never bypassed by remote=false).
  *   4. Cross-subject and cross-account records are hard-filtered on reads,
- *      writes, write-receipt checks, pages, belief history, and withdrawals.
+ *      writes, write-receipt checks, pages, belief history, ops/call, and withdrawals.
  */
 
 import { opError } from '../core/ops/contract.ts';
@@ -31,6 +31,7 @@ import {
 } from './types.ts';
 
 export const SCOPE_TAG_PREFIX = 'gbrain-scope:v1:';
+export const FRONTMATTER_SCOPE_TAG_KEY = 'gbrain_scope_tag';
 
 const AGENT_PRIVATE_ENTITY_RE = /^openmausbot-self-/i;
 const ACCOUNT_PRIVATE_ENTITY_RE = /(?:^|[/-])account-(\d+)(?:\/|$)|^quant\/equity\/owner-(\d+)(?:\/account-(\d+))?|^alpha-x-.*-owner-(\d+)$|^openmausbot-[a-f0-9]{28}$/i;
@@ -54,6 +55,41 @@ export function extractAccountIdFromSlug(value: string | null | undefined): stri
   const acct = /(?:^|[/-])account-(\d+)(?:\/|$)/i.exec(trimmed);
   if (acct) return acct[1]!;
   return null;
+}
+
+/**
+ * Strict ownership match for agent_private `openmausbot-self-*` entities/slugs.
+ * Never relaxes based on whether `subjectId` itself carries the prefix:
+ *   - subject_id "bot-1" matches "openmausbot-self-bot-1", "openmausbot-self-bot-1-0", "openmausbot-self-bot-1/..."
+ *   - subject_id "bot-1" does NOT match "openmausbot-self-victim-0" or "openmausbot-self-bot-10-0"
+ *   - subject_id "openmausbot-self-agentA-0" matches "openmausbot-self-agentA-0" only (or exact sub-segments)
+ */
+export function agentPrivateRefMatchesSubject(ref: string, subjectId: string): boolean {
+  const r = ref.trim().toLowerCase();
+  const s = subjectId.trim().toLowerCase();
+  if (!r || !s) return false;
+  if (r === s || r.startsWith(`${s}-`) || r.startsWith(`${s}/`)) return true;
+  if (!isAgentPrivateSlug(s)) {
+    const prefixed = `openmausbot-self-${s}`;
+    if (r === prefixed || r.startsWith(`${prefixed}-`) || r.startsWith(`${prefixed}/`)) return true;
+  }
+  return false;
+}
+
+function accountPrivateRefMatchesScope(ref: string | null | undefined, scope: NormalizedScope): boolean {
+  if (!ref) return true;
+  const r = ref.trim().toLowerCase();
+  if (scope.entity && r !== scope.entity.toLowerCase()) return false;
+  const slugAcct = extractAccountIdFromSlug(r);
+  const scopeAcct = extractAccountIdFromSlug(scope.accountId) ?? (/^\d+$/.test(scope.accountId ?? '') ? scope.accountId! : null);
+  if (slugAcct && scopeAcct) return slugAcct === scopeAcct;
+  if (scope.accountId) {
+    const acctLower = scope.accountId.toLowerCase();
+    if (r === acctLower || r.startsWith(`${acctLower}-`) || r.startsWith(`${acctLower}/`) || r.endsWith(`-${acctLower}`)) return true;
+    if (!slugAcct && r.includes(`account-${acctLower}`)) return true;
+    return false;
+  }
+  return true;
 }
 
 function cleanId(raw: unknown, field: string, maxLen = 160): string {
@@ -122,7 +158,7 @@ export function validateScope(raw: unknown, fallbackSourceId = 'default'): Norma
     throw opError(
       'invalid_params',
       `scope.visibility must be one of: ${MEMORY_VISIBILITIES.join(', ')}.`,
-      `Pass scope.visibility as "private" or "world".`,
+      'Pass scope.visibility as "private" or "world".',
     );
   }
   const sourceId = input.source_id !== undefined && input.source_id !== null && String(input.source_id).trim() !== ''
@@ -178,7 +214,7 @@ export function validateScope(raw: unknown, fallbackSourceId = 'default'): Norma
 
 /**
  * Enforce write-time boundary on target entity/slug + visibility.
- * Prevents cross-domain or cross-account writes before touching storage.
+ * Prevents cross-domain, cross-subject, or cross-account writes before touching storage.
  */
 export function assertWriteBoundary(
   scope: NormalizedScope,
@@ -209,8 +245,8 @@ export function assertWriteBoundary(
     if (ref && isAccountPrivateSlug(ref)) {
       throw opError('scope_denied', `Target "${ref}" belongs to account_private and cannot be written under agent_private.`, 'Use domain "account_private" with the matching account_id.');
     }
-    if (ref && isAgentPrivateSlug(ref) && isAgentPrivateSlug(scope.subjectId) && ref !== scope.subjectId && !ref.startsWith(scope.subjectId)) {
-      throw opError('scope_denied', `Target "${ref}" does not match agent_private subject "${scope.subjectId}".`, 'Scope writes to the caller subject entity.');
+    if (ref && isAgentPrivateSlug(ref) && !agentPrivateRefMatchesSubject(ref, scope.subjectId)) {
+      throw opError('scope_denied', `Target "${ref}" does not match agent_private subject "${scope.subjectId}".`, 'Scope writes strictly to the caller subject entity.');
     }
     return;
   }
@@ -221,12 +257,70 @@ export function assertWriteBoundary(
     if (ref && isAgentPrivateSlug(ref)) {
       throw opError('scope_denied', `Target "${ref}" belongs to agent_private and cannot be written under account_private.`, 'Use domain "agent_private".');
     }
-    const slugAcct = extractAccountIdFromSlug(ref);
-    const scopeAcct = extractAccountIdFromSlug(scope.accountId) ?? (/^\d+$/.test(scope.accountId ?? '') ? scope.accountId! : null);
-    if (slugAcct && scopeAcct && slugAcct !== scopeAcct) {
-      throw opError('scope_denied', `Target "${ref}" (account ${slugAcct}) crosses account_private boundary for account "${scope.accountId}".`, 'Match target entity to the caller account_id.');
+    if (ref && isAccountPrivateSlug(ref) && !accountPrivateRefMatchesScope(ref, scope)) {
+      throw opError('scope_denied', `Target "${ref}" crosses account_private boundary for account "${scope.accountId}".`, 'Match target entity to the caller account_id.');
     }
+    return;
   }
+  if (ref && isRestrictedPrivateSlug(ref)) {
+    throw opError('scope_denied', `Target "${ref}" belongs to a restricted private namespace and cannot be written under "${scope.domain}".`, 'Use agent_private or account_private for that target.');
+  }
+}
+
+/**
+ * Ensure private document writes always persist `visibility: private` (and the
+ * internal scope tag) in YAML frontmatter so database-level visibility checks
+ * never misclassify private pages as world pages.
+ */
+export function ensurePrivateDocumentFrontmatter(content: string, scope: NormalizedScope): string {
+  if (scope.visibility !== 'private') return content;
+  const fmMatch = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---(?=[ \t]*(?:\r?\n|$))/.exec(content);
+  if (fmMatch) {
+    const fmBody = fmMatch[1]!;
+    const visLine = /^[ \t]*visibility[ \t]*:[ \t]*([^\r\n#]+)/m.exec(fmBody);
+    if (visLine) {
+      const val = visLine[1]!.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+      if (val && val !== 'private') {
+        throw opError(
+          'scope_denied',
+          `Document frontmatter visibility "${val}" conflicts with private scope "${scope.domain}".`,
+          'Set frontmatter visibility: private or omit it when writing a private document.',
+        );
+      }
+    }
+    const additions: string[] = [];
+    if (!visLine) additions.push('visibility: private');
+    if (!new RegExp(`^[ \\t]*${FRONTMATTER_SCOPE_TAG_KEY}[ \\t]*:`, 'm').test(fmBody)) {
+      additions.push(`${FRONTMATTER_SCOPE_TAG_KEY}: '${scope.scopeTag}'`);
+    }
+    if (additions.length === 0) return content;
+    const eol = content.includes('\r\n') ? '\r\n' : '\n';
+    const injected = `${fmBody}${eol}${additions.join(eol)}`;
+    return `---${eol}${injected}${eol}---${content.slice(fmMatch[0].length)}`;
+  }
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  return `---${eol}visibility: private${eol}${FRONTMATTER_SCOPE_TAG_KEY}: '${scope.scopeTag}'${eol}---${eol}${eol}${content}`;
+}
+
+function scopeTagMatches(parsedTag: ParsedScopeTag, scope: NormalizedScope, vis: string, domains: readonly MemoryDomain[]): boolean {
+  if (!domains.includes(parsedTag.domain)) return false;
+  if (parsedTag.domain === 'agent_private') {
+    return vis === 'private' && parsedTag.principal.toLowerCase() === scope.subjectId.toLowerCase();
+  }
+  if (parsedTag.domain === 'account_private') {
+    return vis === 'private' && parsedTag.principal.toLowerCase() === (scope.accountId ?? scope.subjectId).toLowerCase();
+  }
+  if (parsedTag.domain === 'peer_relation') {
+    const expected = encodeScopeTag('peer_relation', scope.subjectId, undefined, scope.peerId).slice(`${SCOPE_TAG_PREFIX}peer_relation:`.length);
+    return parsedTag.principal.toLowerCase() === expected.toLowerCase();
+  }
+  if (parsedTag.domain === 'user_fact') {
+    return parsedTag.principal.toLowerCase() === scope.subjectId.toLowerCase() && (scope.visibility === 'private' || vis === 'world');
+  }
+  if (parsedTag.domain === 'shared_knowledge') {
+    return vis === 'world';
+  }
+  return false;
 }
 
 /**
@@ -252,23 +346,9 @@ export function factVisibleInScope(
   const parsedTag = parseScopeTag(row.source_session);
 
   if (parsedTag) {
-    if (!domains.includes(parsedTag.domain)) return false;
-    if (parsedTag.domain === 'agent_private') {
-      return vis === 'private' && parsedTag.principal === scope.subjectId;
-    }
-    if (parsedTag.domain === 'account_private') {
-      return vis === 'private' && parsedTag.principal === (scope.accountId ?? scope.subjectId);
-    }
-    if (parsedTag.domain === 'peer_relation') {
-      const expected = encodeScopeTag('peer_relation', scope.subjectId, undefined, scope.peerId).slice(`${SCOPE_TAG_PREFIX}peer_relation:`.length);
-      return parsedTag.principal === expected;
-    }
-    if (parsedTag.domain === 'user_fact') {
-      return parsedTag.principal === scope.subjectId && (scope.visibility === 'private' || vis === 'world');
-    }
-    if (parsedTag.domain === 'shared_knowledge') {
-      return vis === 'world' && !isRestrictedPrivateSlug(entity);
-    }
+    if (!scopeTagMatches(parsedTag, scope, vis, domains)) return false;
+    if (parsedTag.domain === 'shared_knowledge' && isRestrictedPrivateSlug(entity)) return false;
+    return true;
   }
 
   // Legacy / pre-existing rows without an explicit gbrain-scope tag: enforce strict
@@ -289,24 +369,13 @@ export function factVisibleInScope(
     if (isAccountPrivateSlug(entity)) return false;
     const entLower = entity?.toLowerCase();
     const scopeEntLower = scope.entity?.toLowerCase();
-    const subjectLower = scope.subjectId.toLowerCase();
     if (scopeEntLower && entLower !== scopeEntLower) return false;
-    if (isAgentPrivateSlug(scope.subjectId) && entLower && entLower !== subjectLower) return false;
-    if (!scopeEntLower && entLower && isAgentPrivateSlug(entLower) && !entLower.startsWith(`openmausbot-self-${subjectLower}`) && entLower !== subjectLower) {
-      return false;
-    }
+    if (entity && isAgentPrivateSlug(entity) && !agentPrivateRefMatchesSubject(entity, scope.subjectId)) return false;
     return true;
   }
   if (domains.includes('account_private') && scope.domain === 'account_private') {
     if (isAgentPrivateSlug(entity)) return false;
-    const entLower = entity?.toLowerCase();
-    const scopeEntLower = scope.entity?.toLowerCase();
-    if (scopeEntLower && entLower !== scopeEntLower) return false;
-    const slugAcct = extractAccountIdFromSlug(entity);
-    const scopeAcct = extractAccountIdFromSlug(scope.accountId) ?? (/^\d+$/.test(scope.accountId ?? '') ? scope.accountId! : null);
-    if (slugAcct && scopeAcct && slugAcct !== scopeAcct) return false;
-    if (!slugAcct && scope.accountId && entLower && entLower !== scope.accountId.toLowerCase() && !entLower.includes(scope.accountId.toLowerCase())) return false;
-    return true;
+    return accountPrivateRefMatchesScope(entity, scope);
   }
   if (domains.includes('user_fact') && scope.domain === 'user_fact') {
     if (isAccountPrivateSlug(entity) || isAgentPrivateSlug(entity)) return false;
@@ -321,37 +390,65 @@ export function factVisibleInScope(
 
 /**
  * Evaluate whether a page/search hit is visible under the caller's 5D scope.
+ *
+ * Key invariants:
+ *   - Explicit `visibility: 'private'` (or frontmatter `visibility: private`) NEVER
+ *     leaks to `shared_knowledge` or any `world` scope, regardless of slug shape.
+ *   - Legacy anchor pages matching a caller's own restricted namespace
+ *     (e.g. `alpha-adaptive-account-71` or `openmausbot-self-chief-0`) that predate
+ *     explicit `visibility: private` frontmatter (i.e. visibility unspecified, not
+ *     explicitly `'world'`) are admitted as private pages for their own domain/owner.
+ *   - Pages stamped with `gbrain_scope_tag` in frontmatter enforce exact domain/principal match.
  */
 export function pageVisibleInScope(
   scope: NormalizedScope,
   row: { source_id?: string | null; slug?: string | null; visibility?: string | null; frontmatter?: Record<string, unknown> | null },
 ): boolean {
   if (row.source_id && row.source_id !== scope.sourceId) return false;
-  const fmVis = row.frontmatter && typeof row.frontmatter.visibility === 'string' ? row.frontmatter.visibility : undefined;
-  const vis = row.visibility ?? fmVis ?? 'world';
+  const fm = row.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter : null;
+  const fmVis = fm && typeof fm.visibility === 'string' ? fm.visibility.trim().toLowerCase() : undefined;
+  const rawVis = typeof row.visibility === 'string' && row.visibility.trim() ? row.visibility.trim().toLowerCase() : undefined;
+  const explicitVis = rawVis ?? fmVis;
   const slug = row.slug ?? null;
 
-  if (scope.domain === 'shared_knowledge') {
-    return vis !== 'private' && !isRestrictedPrivateSlug(slug);
+  // If the page carries an explicit internal scope tag in frontmatter, enforce it directly.
+  const fmTag = fm ? parseScopeTag(fm[FRONTMATTER_SCOPE_TAG_KEY]) : null;
+  if (fmTag) {
+    const effectiveVis = explicitVis ?? (fmTag.domain === 'shared_knowledge' ? 'world' : 'private');
+    if (!scopeTagMatches(fmTag, scope, effectiveVis, scope.allowedDomains)) return false;
+    if (fmTag.domain === 'shared_knowledge' && isRestrictedPrivateSlug(slug)) return false;
+    return true;
   }
+
+  if (scope.domain === 'shared_knowledge') {
+    return explicitVis !== 'private' && !isRestrictedPrivateSlug(slug);
+  }
+
   if (scope.domain === 'agent_private') {
     if (isAccountPrivateSlug(slug)) return false;
-    if (vis === 'world') return scope.allowedDomains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
-    const slugLower = slug?.toLowerCase();
-    if (scope.entity && slugLower !== scope.entity.toLowerCase()) return false;
-    if (isAgentPrivateSlug(scope.subjectId) && slugLower && slugLower !== scope.subjectId.toLowerCase()) return false;
+    const isOwnRestricted = Boolean(slug && isAgentPrivateSlug(slug));
+    // Explicit world page (not a private agent slug): allowed only if shared_knowledge is also in allowedDomains.
+    if (explicitVis === 'world' || (explicitVis === undefined && !isOwnRestricted)) {
+      return scope.allowedDomains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
+    }
+    // Private page or legacy untagged agent_private anchor page: verify strict subject/entity ownership.
+    if (scope.entity && slug?.toLowerCase() !== scope.entity.toLowerCase()) return false;
+    if (slug && isOwnRestricted && !agentPrivateRefMatchesSubject(slug, scope.subjectId)) return false;
     return true;
   }
+
   if (scope.domain === 'account_private') {
     if (isAgentPrivateSlug(slug)) return false;
-    if (vis === 'world') return scope.allowedDomains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
-    const slugAcct = extractAccountIdFromSlug(slug);
-    const scopeAcct = extractAccountIdFromSlug(scope.accountId) ?? (/^\d+$/.test(scope.accountId ?? '') ? scope.accountId! : null);
-    if (slugAcct && scopeAcct && slugAcct !== scopeAcct) return false;
-    if (scope.entity && slug && slug.toLowerCase() !== scope.entity.toLowerCase()) return false;
-    return true;
+    const isOwnRestricted = Boolean(slug && isAccountPrivateSlug(slug));
+    if (explicitVis === 'world' || (explicitVis === undefined && !isOwnRestricted)) {
+      return scope.allowedDomains.includes('shared_knowledge') && !isRestrictedPrivateSlug(slug);
+    }
+    // Private page or legacy untagged account_private anchor page: verify strict account ownership.
+    return accountPrivateRefMatchesScope(slug, scope);
   }
-  if (vis === 'private' && scope.visibility !== 'private') return false;
+
+  // user_fact / peer_relation
+  if (explicitVis === 'private' && scope.visibility !== 'private') return false;
   if (isAccountPrivateSlug(slug) || isAgentPrivateSlug(slug)) return false;
   return true;
 }

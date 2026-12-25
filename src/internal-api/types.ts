@@ -1,10 +1,11 @@
 /**
  * Internal Native Direct API types and contracts (Phase 1).
  *
- * Dedicated loopback / Unix-domain-socket JSON plane for co-located trusted
- * services (OpenMausBot Node host and Alpha-X Python workers). Keeps external
- * MCP + OAuth untouched while eliminating internal OAuth token exchange,
- * MCP session ceremony, hidden-tool unlocking, and docker-exec withdrawal hacks.
+ * Dedicated private-network (LAN / Docker bridge / loopback / Tailscale) or
+ * Unix-domain-socket JSON plane for co-located and LAN-trusted services
+ * (OpenMausBot Node host, Alpha-X Python workers, Home-AMD, Windows 11 LAN).
+ * Keeps external MCP + OAuth untouched while blocking all public internet
+ * access and public reverse-proxy forwarding.
  */
 
 export const INTERNAL_API_VERSION = 1 as const;
@@ -73,18 +74,21 @@ export interface InternalApiErrorBody {
   error: string;
   code: string;
   message: string;
+  reason?: string;
   suggestion?: string;
   detail?: string;
   retryable?: boolean;
   write_request?: Record<string, unknown>;
 }
 
+export type InternalTransportKind = 'private_tcp' | 'unix_socket';
+
 export interface InternalServerOptions {
-  /** Loopback TCP host (STRICTLY 127.0.0.1, ::1, or localhost). */
+  /** TCP bind host: 0.0.0.0, ::, loopback, or private LAN IP (public IPs refused). */
   bind?: string;
-  /** Loopback TCP port (0 for ephemeral port in tests). */
+  /** TCP port (0 for ephemeral port in tests). */
   port?: number;
-  /** Local Unix domain socket path (mutually exclusive with TCP port when socket-only). */
+  /** Optional local Unix domain socket path. */
   socketPath?: string;
   /** File mode for Unix domain socket (default 0o600). */
   socketMode?: number;

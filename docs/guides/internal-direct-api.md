@@ -1,14 +1,18 @@
-# Internal Native Direct API (Loopback / Unix Socket)
+# Internal Native Direct API (Private Network / Optional Unix Socket)
 
 GBrain exposes two independent surfaces from the same resident process:
 
 1. **External Standard MCP + OAuth Surface** (`gbrain serve --http --port 30082`): unchanged, serving external agents (Codex, Claude Code, AGY, ChatGPT, remote clients) with full OAuth 2.1 and MCP Streamable HTTP compatibility.
-2. **Internal Native Direct JSON API** (`--internal-port` / `--internal-socket`): dedicated local-only JSON plane for co-located trusted processes (OpenMausBot Node host and Alpha-X Python workers). Eliminates internal OAuth token exchange, MCP handshake ceremony, hidden-tool unlocking (`request_tools`), text-fence unwrapping, and container `docker exec` withdrawal workarounds.
+2. **Internal Native Direct JSON API** (`--internal-port` / optional `--internal-socket`): dedicated private-network-only JSON plane for trusted intranet hosts and containers (Home-Intel, Home-AMD, Windows 11 LAN workstations, OpenMausBot Node host, Alpha-X Python workers, and Docker bridge containers). Eliminates internal OAuth token exchange, MCP handshake ceremony, hidden-tool unlocking (`request_tools`), text-fence unwrapping, and container `docker exec` withdrawal workarounds.
 
-## Physical Isolation Rules
+## Private-Network Isolation Rules (Allow Intranet, Block Public Internet)
 
-- **Loopback TCP (`--internal-port` / `GBRAIN_INTERNAL_PORT`)**: binds **strictly** to `127.0.0.1`, `::1`, or `localhost` (`--internal-bind` / `GBRAIN_INTERNAL_BIND`). Any non-loopback address (`0.0.0.0`, `::`, LAN IP) is **hard-refused** at startup (`internal_bind_refused`). Incoming peer addresses are re-verified as loopback on every request.
-- **Unix Domain Socket (`--internal-socket` / `GBRAIN_INTERNAL_SOCKET`)**: binds a local socket file (default mode `0600`, configurable via `GBRAIN_INTERNAL_SOCKET_MODE`, e.g. `0660` for container-to-host shared volume mounts such as `/app/gbrain/gbrain_data/internal.sock`). Never reachable over any network interface.
+- **Private-Network TCP (`--internal-port` / `GBRAIN_INTERNAL_PORT`, recommended port `30083`)**:
+  - `--internal-bind` / `GBRAIN_INTERNAL_BIND` defaults to `0.0.0.0` (allows `0.0.0.0`, `::`, loopback `127.0.0.1`/`::1`/`localhost`, RFC1918 private LAN IPs, CGNAT/Tailscale `100.64.0.0/10`, and IPv6 ULA/link-local `fc00::/7`/`fe80::/10`) so Docker bridge containers can map `-p 30083:30083` directly and LAN peers can connect over HTTP. Public IPs and public hostnames are hard-refused at startup (`internal_bind_refused`).
+  - **Per-request inbound enforcement**: every HTTP request validates `socket.remoteAddress` against loopback, RFC1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT/Tailscale (`100.64/10`), IPv6 ULA (`fc00::/7`), link-local (`fe80::/10`), and IPv4-mapped IPv6 equivalents. Any public IP is hard-blocked with HTTP `403` (`code: "private_network_only"`).
+  - **Anti-public-reverse-proxy guardrail**: requests carrying `CF-Connecting-IP`, `True-Client-IP`, or an `X-Forwarded-For` containing any public/non-private IP are unconditionally rejected with HTTP `403 private_network_only`.
+  - **Hard operational rule**: NEVER expose port `30083` through Cloudflare Tunnel, nginx/Caddy public vhosts, or router port-forwarding.
+- **Optional Unix Domain Socket (`--internal-socket` / `GBRAIN_INTERNAL_SOCKET`)**: still supported for same-host deployments (default mode `0600`, configurable via `GBRAIN_INTERNAL_SOCKET_MODE`).
 - **Runaway Circuit Breaker**: protective in-flight cap (`GBRAIN_INTERNAL_MAX_INFLIGHT`, default `64`) and per-caller burst fuse (`GBRAIN_INTERNAL_MAX_RPM`, default `1200`), preventing runaway loops without imposing public multi-tenant rate limits.
 
 ## Mandatory 5-Dimension Logical Isolation (`scope`)
@@ -54,19 +58,22 @@ Every memory, page, belief, and withdrawal call must include an explicit `scope`
 
 ## Enabling & Rollback
 
-### Option A: Shared Unix Domain Socket (Recommended for Docker bridge containers)
+### Option A: Docker Bridge / Intranet HTTP on Port 30083 (Recommended Default)
+```bash
+# Container env (with Docker port mapping -p 30083:30083):
+GBRAIN_INTERNAL_PORT=30083
+GBRAIN_INTERNAL_BIND=0.0.0.0
+# Or via CLI:
+gbrain serve --http --port 30082 --bind 0.0.0.0 --internal-port 30083 --internal-bind 0.0.0.0
+```
+- Same-host callers use `http://127.0.0.1:30083`; LAN peers (Home-AMD, Windows 11, other hosts) use `http://<Home-Intel-LAN-IP>:30083`.
+- **WARNING**: Never publish port `30083` to Cloudflare Tunnel, public reverse proxies, or WAN port-forwarding. Inbound public IPs and public proxy headers are blocked with `403 private_network_only`.
+
+### Option B: Optional Local Unix Domain Socket
 ```bash
 # Container env (mounted volume /app/gbrain/gbrain_data shared with host):
 GBRAIN_INTERNAL_SOCKET=/app/gbrain/gbrain_data/internal.sock
 GBRAIN_INTERNAL_SOCKET_MODE=0660
-```
-
-### Option B: Loopback TCP (Recommended for host-networked or bare-metal deploys)
-```bash
-gbrain serve --http --port 30082 --bind 0.0.0.0 --internal-port 30083 --internal-bind 127.0.0.1
-# or via env:
-GBRAIN_INTERNAL_PORT=30083
-GBRAIN_INTERNAL_BIND=127.0.0.1
 ```
 
 ### Build & Rollback

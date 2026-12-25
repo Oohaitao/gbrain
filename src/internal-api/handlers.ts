@@ -21,12 +21,17 @@ import { VERSION } from '../version.ts';
 import {
   INTERNAL_API_VERSION,
   type InternalSecretMode,
+  type InternalTransportKind,
   type InternalWriteStatus,
   type NormalizedScope,
 } from './types.ts';
 import {
+  agentPrivateRefMatchesSubject,
   assertWriteBoundary,
+  ensurePrivateDocumentFrontmatter,
   factVisibleInScope,
+  isAccountPrivateSlug,
+  isAgentPrivateSlug,
   isRestrictedPrivateSlug,
   pageVisibleInScope,
   screenInternalWriteSecrets,
@@ -37,7 +42,7 @@ export interface InternalHandlerDeps {
   engine: BrainEngine;
   config: GBrainConfig;
   secretMode: InternalSecretMode;
-  transport: { kind: 'loopback_tcp' | 'unix_socket'; bind: string };
+  transport: { kind: InternalTransportKind; bind: string };
   log: (line: string) => void;
 }
 
@@ -149,6 +154,155 @@ function collectDegradedReasons(parts: Array<unknown>): string[] {
   };
   for (const part of parts) add(part);
   return [...reasons];
+}
+
+// ---------------------------------------------------------------------------
+// Batched DB-level visibility loaders (fail-closed, never assume world)
+// ---------------------------------------------------------------------------
+
+interface DbPageMeta {
+  slug: string;
+  frontmatter: Record<string, unknown> | null;
+  pageReaders: string[] | null;
+}
+
+interface DbFactMeta {
+  id: number;
+  source_id: string;
+  visibility: string;
+  entity_slug: string | null;
+  source_markdown_slug: string | null;
+  source: string | null;
+  source_session: string | null;
+}
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  return null;
+}
+
+async function loadPageVisibilityMap(
+  engine: BrainEngine,
+  sourceId: string,
+  slugs: Iterable<string | null | undefined>,
+): Promise<Map<string, DbPageMeta>> {
+  const unique = [...new Set([...slugs].filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(s => s.trim()))];
+  const map = new Map<string, DbPageMeta>();
+  if (unique.length === 0) return map;
+  const rows = await engine.executeRaw<{ slug: string; frontmatter: unknown; page_readers: unknown }>(
+    `SELECT slug, frontmatter, page_readers
+       FROM pages
+      WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL`,
+    [sourceId, unique],
+  );
+  for (const row of rows) {
+    map.set(row.slug, {
+      slug: row.slug,
+      frontmatter: parseJsonObject(row.frontmatter),
+      pageReaders: Array.isArray(row.page_readers) ? row.page_readers.filter((v): v is string => typeof v === 'string') : null,
+    });
+  }
+  return map;
+}
+
+async function loadFactVisibilityMap(
+  engine: BrainEngine,
+  sourceId: string,
+  ids: Iterable<number>,
+): Promise<Map<number, DbFactMeta>> {
+  const unique = [...new Set([...ids].filter(n => Number.isSafeInteger(n) && n > 0))];
+  const map = new Map<number, DbFactMeta>();
+  if (unique.length === 0) return map;
+  const rows = await engine.executeRaw<DbFactMeta & { id: number | string }>(
+    `SELECT id, source_id, visibility, entity_slug, source_markdown_slug, source, source_session
+       FROM facts
+      WHERE source_id = $1 AND id = ANY($2::bigint[])`,
+    [sourceId, unique],
+  );
+  for (const row of rows) {
+    const idNum = Number(row.id);
+    map.set(idNum, { ...row, id: idNum });
+  }
+  return map;
+}
+
+function pageRowVisibleInScope(
+  scope: NormalizedScope,
+  slug: string | null | undefined,
+  rowSourceId: string | undefined,
+  inlineRow: { visibility?: unknown; frontmatter?: unknown },
+  visMap: ReadonlyMap<string, DbPageMeta>,
+): boolean {
+  if (rowSourceId && rowSourceId !== scope.sourceId) return false;
+  const trimmedSlug = typeof slug === 'string' ? slug.trim() : '';
+  if (!trimmedSlug) return false;
+  const meta = visMap.get(trimmedSlug);
+  // Fail-closed: never treat a missing DB row as world-visible.
+  if (!meta) return false;
+  if (meta.pageReaders && meta.pageReaders.length > 0 && scope.visibility === 'world') return false;
+  const fm = meta.frontmatter ?? parseJsonObject(inlineRow.frontmatter);
+  const inlineVis = typeof inlineRow.visibility === 'string' && inlineRow.visibility.trim()
+    ? inlineRow.visibility.trim()
+    : undefined;
+  return pageVisibleInScope(scope, {
+    source_id: rowSourceId ?? scope.sourceId,
+    slug: trimmedSlug,
+    visibility: inlineVis,
+    frontmatter: fm,
+  });
+}
+
+function factRowVisibleInScope(
+  scope: NormalizedScope,
+  row: Record<string, unknown>,
+  factMap: ReadonlyMap<number, DbFactMeta>,
+  pageVisMap?: ReadonlyMap<string, DbPageMeta>,
+): boolean {
+  const idNum = Number(row.id ?? row.fact_id);
+  const db = Number.isSafeInteger(idNum) && idNum > 0 ? factMap.get(idNum) : undefined;
+  if (Number.isSafeInteger(idNum) && idNum > 0 && !db) return false;
+  const effectiveSource = db?.source_id ?? (typeof row.source_id === 'string' ? row.source_id : scope.sourceId);
+  const effectiveVis = db?.visibility ?? (typeof row.visibility === 'string' ? row.visibility : 'private');
+  const effectiveEntity = db ? db.entity_slug : (typeof row.entity_slug === 'string' ? row.entity_slug : null);
+  const effectiveMarkdownSlug = db ? db.source_markdown_slug : (typeof row.source_markdown_slug === 'string' ? row.source_markdown_slug : null);
+  const ok = factVisibleInScope(scope, {
+    source_id: effectiveSource,
+    visibility: effectiveVis,
+    entity_slug: effectiveEntity,
+    source_markdown_slug: effectiveMarkdownSlug,
+    source: db ? db.source : (typeof row.provenance === 'string' ? row.provenance : (typeof row.source === 'string' ? row.source : null)),
+    source_session: db ? db.source_session : (typeof row.source_session === 'string' ? row.source_session : null),
+  });
+  if (!ok) return false;
+  if (effectiveMarkdownSlug && pageVisMap && pageVisMap.has(effectiveMarkdownSlug)) {
+    return pageRowVisibleInScope(scope, effectiveMarkdownSlug, effectiveSource, {}, pageVisMap);
+  }
+  return true;
+}
+
+function assertWorldDocumentNotPrivateFrontmatter(content: string, scope: NormalizedScope): void {
+  if (scope.visibility !== 'world') return;
+  const fmMatch = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---(?=[ \t]*(?:\r?\n|$))/.exec(content);
+  if (!fmMatch) return;
+  const visLine = /^[ \t]*visibility[ \t]*:[ \t]*([^\r\n#]+)/m.exec(fmMatch[1]!);
+  if (!visLine) return;
+  const val = visLine[1]!.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+  if (val === 'private') {
+    throw opError(
+      'scope_denied',
+      `Document frontmatter visibility "private" conflicts with world scope "${scope.domain}".`,
+      'Use a private scope (agent_private, account_private, or user_fact/private) to write private documents.',
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -265,13 +419,15 @@ export async function handleMemoryWrite(
       throw opError('invalid_params', 'Document write requires non-empty slug and content.', 'Pass slug and content strings.');
     }
     assertWriteBoundary(scope, { slug, visibility: typeof body.visibility === 'string' ? body.visibility : scope.visibility });
+    assertWorldDocumentNotPrivateFrontmatter(content, scope);
     const screened = screenInternalWriteSecrets('memories.write:document', { content }, deps.secretMode);
+    const contentToStore = ensurePrivateDocumentFrontmatter(screened.fields.content, scope);
     const ctx = buildInternalContext(deps, scope);
     const putOp = requireOp('put_page');
     try {
       const result = asObj(await withEngineScope(deps.engine, () => putOp.handler(ctx, {
         slug,
-        content: screened.fields.content,
+        content: contentToStore,
         source_id: scope.sourceId,
         request_id: requestId,
         content_origin: contentOrigin,
@@ -625,36 +781,32 @@ export async function handleMemoryRecall(
   ));
 
   const rawFacts = Array.isArray(recallOut.facts) ? recallOut.facts as Record<string, unknown>[] : [];
-  // Fetch source_session tags in one batched read for strict 5D tag verification.
+  const rawResults = Array.isArray(recallOut.results) ? recallOut.results as Record<string, unknown>[] : [];
+  // Fetch authoritative visibility, entity_slug, source_markdown_slug, and source_session
+  // from DB in batched reads — never default missing fields to world.
   const factIds = rawFacts
     .map(f => Number(f.id ?? f.fact_id))
     .filter(n => Number.isSafeInteger(n) && n > 0);
-  const sessionById = new Map<number, string | null>();
-  if (factIds.length > 0) {
-    const tagRows = await deps.engine.executeRaw<{ id: number | string; source_session: string | null }>(
-      'SELECT id, source_session FROM facts WHERE source_id = $1 AND id = ANY($2::bigint[])',
-      [scope.sourceId, factIds],
-    ).catch(() => []);
-    for (const row of tagRows) sessionById.set(Number(row.id), row.source_session);
+  const factMap = await loadFactVisibilityMap(deps.engine, scope.sourceId, factIds);
+  const recallSlugs: string[] = [];
+  for (const r of rawResults) {
+    if (typeof r.slug === 'string' && r.slug.trim()) recallSlugs.push(r.slug.trim());
   }
+  for (const dbFact of factMap.values()) {
+    if (dbFact.source_markdown_slug) recallSlugs.push(dbFact.source_markdown_slug);
+  }
+  const pageVisMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, recallSlugs);
 
-  const filteredFacts = rawFacts.filter(f => {
-    const idNum = Number(f.id ?? f.fact_id);
-    return factVisibleInScope(scope, {
-      source_id: typeof f.source_id === 'string' ? f.source_id : scope.sourceId,
-      visibility: typeof f.visibility === 'string' ? f.visibility : 'world',
-      entity_slug: typeof f.entity_slug === 'string' ? f.entity_slug : null,
-      source: typeof f.provenance === 'string' ? f.provenance : (typeof f.source === 'string' ? f.source : null),
-      source_session: sessionById.get(idNum) ?? (typeof f.source_session === 'string' ? f.source_session : null),
-    });
-  });
+  const filteredFacts = rawFacts.filter(f => factRowVisibleInScope(scope, f, factMap, pageVisMap));
 
-  let filteredResults = (Array.isArray(recallOut.results) ? recallOut.results as Record<string, unknown>[] : []).filter(r =>
-    pageVisibleInScope(scope, {
-      source_id: typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
-      slug: typeof r.slug === 'string' ? r.slug : null,
-      visibility: typeof r.visibility === 'string' ? r.visibility : undefined,
-    }),
+  let filteredResults = rawResults.filter(r =>
+    pageRowVisibleInScope(
+      scope,
+      typeof r.slug === 'string' ? r.slug : null,
+      typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
+      r,
+      pageVisMap,
+    ),
   );
 
   // Optional enriched hybrid/relational/CRAG/temporal search leg when requested
@@ -690,12 +842,20 @@ export async function handleMemoryRecall(
     cragMeta = queryRetrievalMeta.crag;
     relationalMeta = queryRetrievalMeta.relational;
     if (Array.isArray(qRows) && qRows.length > 0 && (Boolean(until) || Array.isArray(body.types) || filteredResults.length === 0)) {
-      filteredResults = (qRows as Record<string, unknown>[])
-        .filter(r => pageVisibleInScope(scope, {
-          source_id: typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
-          slug: typeof r.slug === 'string' ? r.slug : null,
-          visibility: typeof r.visibility === 'string' ? r.visibility : undefined,
-        }))
+      const qList = qRows as Record<string, unknown>[];
+      const qVisMap = await loadPageVisibilityMap(
+        deps.engine,
+        scope.sourceId,
+        qList.map(r => (typeof r.slug === 'string' ? r.slug : null)),
+      );
+      filteredResults = qList
+        .filter(r => pageRowVisibleInScope(
+          scope,
+          typeof r.slug === 'string' ? r.slug : null,
+          typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
+          r,
+          qVisMap,
+        ))
         .map(r => ({
           slug: r.slug,
           title: r.title ?? null,
@@ -779,12 +939,20 @@ export async function handleMemorySearch(
   );
 
   const retrievalMeta = asObj(metaOut.retrieval);
-  const rows = (Array.isArray(rawRows) ? rawRows as Record<string, unknown>[] : []).filter(r =>
-    pageVisibleInScope(scope, {
-      source_id: typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
-      slug: typeof r.slug === 'string' ? r.slug : null,
-      visibility: typeof r.visibility === 'string' ? r.visibility : undefined,
-    }),
+  const rawList = Array.isArray(rawRows) ? rawRows as Record<string, unknown>[] : [];
+  const visMap = await loadPageVisibilityMap(
+    deps.engine,
+    scope.sourceId,
+    rawList.map(r => (typeof r.slug === 'string' ? r.slug : null)),
+  );
+  const rows = rawList.filter(r =>
+    pageRowVisibleInScope(
+      scope,
+      typeof r.slug === 'string' ? r.slug : null,
+      typeof r.source_id === 'string' ? r.source_id : scope.sourceId,
+      r,
+      visMap,
+    ),
   );
   const degradedReasons = collectDegradedReasons([retrievalMeta.degraded]);
 
@@ -809,8 +977,39 @@ export async function handleMemorySearch(
 // 7. Pages: list / get (window, valid-time as_of, recorded-time known_as_of) / history
 // ---------------------------------------------------------------------------
 
-function assertSlugReadable(scope: NormalizedScope, slug: string): void {
-  if (!pageVisibleInScope(scope, { source_id: scope.sourceId, slug, visibility: isRestrictedPrivateSlug(slug) ? 'private' : 'world' })) {
+function assertSlugNamespaceReadable(scope: NormalizedScope, slug: string): void {
+  if (scope.domain === 'shared_knowledge' && isRestrictedPrivateSlug(slug)) {
+    throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+  }
+  if (scope.domain === 'agent_private') {
+    if (isAccountPrivateSlug(slug)) {
+      throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+    }
+    if (isAgentPrivateSlug(slug) && !agentPrivateRefMatchesSubject(slug, scope.subjectId)) {
+      throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+    }
+    return;
+  }
+  if (scope.domain === 'account_private') {
+    if (isAgentPrivateSlug(slug)) {
+      throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+    }
+    if (isAccountPrivateSlug(slug) && !pageVisibleInScope(scope, { source_id: scope.sourceId, slug, visibility: 'private' })) {
+      throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+    }
+    return;
+  }
+  if (isRestrictedPrivateSlug(slug)) {
+    throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
+  }
+}
+
+async function assertDbPageReadable(deps: InternalHandlerDeps, scope: NormalizedScope, slug: string): Promise<void> {
+  assertSlugNamespaceReadable(scope, slug);
+  const visMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, [slug]);
+  const meta = visMap.get(slug);
+  if (!meta) return; // let underlying op produce canonical not_found
+  if (!pageRowVisibleInScope(scope, slug, scope.sourceId, {}, visMap)) {
     throw opError('scope_denied', `Page "${slug}" is outside caller scope (${scope.domain}/${scope.subjectId}).`, 'Access only pages permitted by your declared scope.');
   }
 }
@@ -830,14 +1029,20 @@ export async function handlePagesList(
     ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
     ...(typeof body.offset === 'number' ? { offset: body.offset } : {}),
   }));
-  const list = Array.isArray(raw) ? raw : ((asObj(raw).pages ?? asObj(raw).items ?? []) as unknown[]);
-  const pages = (list as Record<string, unknown>[]).filter(row =>
-    pageVisibleInScope(scope, {
-      source_id: typeof row.source_id === 'string' ? row.source_id : scope.sourceId,
-      slug: typeof row.slug === 'string' ? row.slug : null,
-      visibility: typeof row.visibility === 'string' ? row.visibility : undefined,
-      frontmatter: row.frontmatter && typeof row.frontmatter === 'object' ? row.frontmatter as Record<string, unknown> : null,
-    }),
+  const list = (Array.isArray(raw) ? raw : ((asObj(raw).pages ?? asObj(raw).items ?? []) as unknown[])) as Record<string, unknown>[];
+  const visMap = await loadPageVisibilityMap(
+    deps.engine,
+    scope.sourceId,
+    list.map(row => (typeof row.slug === 'string' ? row.slug : null)),
+  );
+  const pages = list.filter(row =>
+    pageRowVisibleInScope(
+      scope,
+      typeof row.slug === 'string' ? row.slug : null,
+      typeof row.source_id === 'string' ? row.source_id : scope.sourceId,
+      row,
+      visMap,
+    ),
   );
   return {
     status: 200,
@@ -852,7 +1057,7 @@ export async function handlePagesGet(
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
   const slug = nonEmptyString(body.slug);
   if (!slug) throw opError('invalid_params', 'slug is required.', 'Pass page slug.');
-  assertSlugReadable(scope, slug);
+  await assertDbPageReadable(deps, scope, slug);
 
   const ctx = buildInternalContext(deps, scope);
   const getOp = requireOp('get_page');
@@ -872,11 +1077,15 @@ export async function handlePagesGet(
 
   const result = asObj(await withEngineScope(deps.engine, () => getOp.handler(ctx, params)));
   const pageObj = asObj(result.page ?? result);
+  const resolvedSlug = typeof pageObj.slug === 'string' ? pageObj.slug : slug;
+  const resolvedFm = parseJsonObject(pageObj.frontmatter);
+  const visMap = resolvedFm ? null : await loadPageVisibilityMap(deps.engine, scope.sourceId, [resolvedSlug]);
+  const finalFm = resolvedFm ?? visMap?.get(resolvedSlug)?.frontmatter ?? null;
   if (!pageVisibleInScope(scope, {
     source_id: typeof pageObj.source_id === 'string' ? pageObj.source_id : scope.sourceId,
-    slug: typeof pageObj.slug === 'string' ? pageObj.slug : slug,
+    slug: resolvedSlug,
     visibility: typeof pageObj.visibility === 'string' ? pageObj.visibility : undefined,
-    frontmatter: pageObj.frontmatter && typeof pageObj.frontmatter === 'object' ? pageObj.frontmatter as Record<string, unknown> : null,
+    frontmatter: finalFm,
   })) {
     throw opError('scope_denied', `Page "${slug}" is private and not visible under scope "${scope.domain}".`, 'Use the appropriate private scope.');
   }
@@ -897,7 +1106,7 @@ export async function handlePagesHistory(
   if (!slug || !kind) {
     throw opError('invalid_params', 'slug and kind ("versions" | "links") are required.', 'Pass slug and kind.');
   }
-  assertSlugReadable(scope, slug);
+  await assertDbPageReadable(deps, scope, slug);
 
   const ctx = buildInternalContext(deps, scope);
   const op = requireOp(kind === 'versions' ? 'get_versions' : 'get_links');
@@ -939,7 +1148,7 @@ export async function handleBeliefsHistory(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const scope = validateScope(body.scope, nonEmptyString(body.source_id) ?? 'default');
   const slug = nonEmptyString(body.slug);
-  if (slug) assertSlugReadable(scope, slug);
+  if (slug) await assertDbPageReadable(deps, scope, slug);
 
   const knownAsOf = nonEmptyString(body.known_as_of);
   if (knownAsOf && slug) {
@@ -1026,8 +1235,340 @@ export async function handleFeedback(
 }
 
 // ---------------------------------------------------------------------------
-// 10. Allowlisted Read-Only Internal Ops Bridge
+// 10. Allowlisted Read-Only Internal Ops Bridge (5D pre-check + post-filter)
 // ---------------------------------------------------------------------------
+
+function parseStringOrCsvList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim());
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(',').map(s => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function precheckOpsCallArgs(scope: NormalizedScope, opName: string, args: Record<string, unknown>): Record<string, unknown> {
+  const safeArgs: Record<string, unknown> = { ...args };
+  if (opName !== 'whoami' && opName !== 'sources_list') {
+    safeArgs.source_id = scope.sourceId;
+    delete safeArgs.prefer_source_id;
+  }
+
+  if (opName === 'entity') {
+    if (typeof safeArgs.name === 'string' && safeArgs.name.trim()) {
+      assertSlugNamespaceReadable(scope, safeArgs.name.trim());
+    }
+    if (Array.isArray(safeArgs.names)) {
+      for (const n of safeArgs.names) {
+        if (typeof n === 'string' && n.trim()) assertSlugNamespaceReadable(scope, n.trim());
+      }
+    }
+    return safeArgs;
+  }
+
+  if (opName === 'context_pack' || opName === 'delta') {
+    for (const ent of parseStringOrCsvList(safeArgs.entities)) {
+      assertSlugNamespaceReadable(scope, ent);
+    }
+    if (Array.isArray(safeArgs.entity_refs)) {
+      for (const ref of safeArgs.entity_refs) {
+        const obj = asObj(ref);
+        if (typeof obj.source_id === 'string' && obj.source_id.trim() && obj.source_id.trim() !== scope.sourceId) {
+          throw opError('scope_denied', `entity_refs source "${obj.source_id}" conflicts with scope.source_id "${scope.sourceId}".`, 'Query only within the declared source_id.');
+        }
+        if (typeof obj.slug === 'string' && obj.slug.trim()) {
+          assertSlugNamespaceReadable(scope, obj.slug.trim());
+        }
+      }
+    }
+    if (typeof safeArgs.counterparty === 'string' && safeArgs.counterparty.trim()) {
+      assertSlugNamespaceReadable(scope, safeArgs.counterparty.trim());
+    }
+    safeArgs.include_private = scope.visibility === 'private' && safeArgs.include_private === true;
+    return safeArgs;
+  }
+
+  return safeArgs;
+}
+
+async function filterEntityOpResult(
+  deps: InternalHandlerDeps,
+  scope: NormalizedScope,
+  rawResult: unknown,
+): Promise<unknown> {
+  const out = asObj(rawResult);
+  // Batch mode (`names: [...]`)
+  if (Array.isArray(out.results)) {
+    const rows = out.results as Record<string, unknown>[];
+    const visMap = await loadPageVisibilityMap(
+      deps.engine,
+      scope.sourceId,
+      rows.map(r => (typeof r.slug === 'string' ? r.slug : null)),
+    );
+    const filtered = rows.map(r => {
+      if (r.found !== true) return r;
+      const slug = typeof r.slug === 'string' ? r.slug : null;
+      const src = typeof r.source_id === 'string' ? r.source_id : scope.sourceId;
+      if (!pageRowVisibleInScope(scope, slug, src, r, visMap)) {
+        return { name: r.name, found: false };
+      }
+      return r;
+    });
+    return { ...out, results: filtered };
+  }
+
+  // Single entity card mode (`name: "..."`)
+  const slugs: string[] = [];
+  const card = out.card && typeof out.card === 'object' ? asObj(out.card) : null;
+  const cardEntity = card ? asObj(card.entity) : null;
+  if (cardEntity && typeof cardEntity.slug === 'string') slugs.push(cardEntity.slug);
+  const collectRefSlugs = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      const rec = asObj(item);
+      if (typeof rec.slug === 'string') slugs.push(rec.slug);
+      if (typeof rec.target === 'string') slugs.push(rec.target);
+      if (typeof rec.to === 'string') slugs.push(rec.to);
+      if (typeof rec.from === 'string') slugs.push(rec.from);
+    }
+  };
+  if (card) {
+    collectRefSlugs(card.edges);
+    collectRefSlugs(card.referenced_by);
+    collectRefSlugs(asObj(card.newer_mentions).rows);
+    collectRefSlugs(asObj(card.identity_siblings).rows);
+  }
+  collectRefSlugs(out.suggestions);
+  collectRefSlugs(out.text_mentions);
+
+  const visMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, slugs);
+  const slugOk = (s: unknown, src?: unknown) =>
+    typeof s === 'string' && pageRowVisibleInScope(scope, s, typeof src === 'string' ? src : scope.sourceId, {}, visMap);
+
+  if (card && cardEntity && typeof cardEntity.slug === 'string') {
+    const cardSource = typeof cardEntity.source_id === 'string' ? cardEntity.source_id : scope.sourceId;
+    if (!pageRowVisibleInScope(scope, cardEntity.slug, cardSource, cardEntity, visMap)) {
+      return { protocol_version: out.protocol_version ?? 1, found: false, latency_ms: out.latency_ms ?? 0 };
+    }
+  }
+
+  const next: Record<string, unknown> = { ...out };
+  if (card) {
+    const nextCard: Record<string, unknown> = { ...card };
+    if (Array.isArray(card.edges)) {
+      nextCard.edges = (card.edges as Record<string, unknown>[]).filter(e => {
+        const ref = typeof e.slug === 'string' ? e.slug : (typeof e.target === 'string' ? e.target : (typeof e.to === 'string' ? e.to : null));
+        return ref ? slugOk(ref, e.source_id) : true;
+      });
+    }
+    if (Array.isArray(card.referenced_by)) {
+      nextCard.referenced_by = (card.referenced_by as Record<string, unknown>[]).filter(r => slugOk(r.slug, r.source_id));
+    }
+    if (card.newer_mentions && typeof card.newer_mentions === 'object') {
+      const nm = asObj(card.newer_mentions);
+      if (Array.isArray(nm.rows)) {
+        nextCard.newer_mentions = { ...nm, rows: (nm.rows as Record<string, unknown>[]).filter(r => slugOk(r.slug, r.source_id)) };
+      }
+    }
+    if (card.identity_siblings && typeof card.identity_siblings === 'object') {
+      const sib = asObj(card.identity_siblings);
+      if (Array.isArray(sib.rows)) {
+        nextCard.identity_siblings = { ...sib, rows: (sib.rows as Record<string, unknown>[]).filter(r => slugOk(r.slug, r.source_id)) };
+      }
+    }
+    next.card = nextCard;
+  }
+  if (Array.isArray(out.suggestions)) {
+    next.suggestions = (out.suggestions as Record<string, unknown>[]).filter(s => slugOk(s.slug, s.source_id));
+  }
+  if (Array.isArray(out.text_mentions)) {
+    next.text_mentions = (out.text_mentions as Record<string, unknown>[]).filter(m => slugOk(m.slug, m.source_id));
+  }
+  return next;
+}
+
+function renderFilteredLines(items: { pages?: Record<string, unknown>[]; cards?: Record<string, unknown>[]; facts?: Record<string, unknown>[]; threads?: Record<string, unknown>[] }): string {
+  const lines: string[] = [];
+  for (const p of items.pages ?? []) {
+    lines.push(`- page: ${String(p.slug ?? '')}${p.title ? ` (${String(p.title)})` : ''}`);
+  }
+  for (const c of items.cards ?? []) {
+    lines.push(`- entity: ${String(c.slug ?? '')}${c.title ? ` (${String(c.title)})` : ''}`);
+  }
+  for (const f of items.facts ?? []) {
+    lines.push(`- fact: ${String(f.fact ?? '')}`);
+  }
+  for (const t of items.threads ?? []) {
+    lines.push(`- thread: ${String(t.summary ?? t.title ?? t.slug ?? '')}`);
+  }
+  return lines.join('\n');
+}
+
+async function filterDeltaOpResult(
+  deps: InternalHandlerDeps,
+  scope: NormalizedScope,
+  rawResult: unknown,
+): Promise<unknown> {
+  const out = asObj(rawResult);
+  const rawPages = Array.isArray(out.pages) ? out.pages as Record<string, unknown>[] : [];
+  const rawFacts = Array.isArray(out.facts) ? out.facts as Record<string, unknown>[] : [];
+  const rawThreads = Array.isArray(out.threads) ? out.threads as Record<string, unknown>[] : [];
+  const rawBeliefs = out.beliefs && typeof out.beliefs === 'object' ? asObj(out.beliefs) : null;
+  const rawBeliefChanges = rawBeliefs && Array.isArray(rawBeliefs.changes) ? rawBeliefs.changes as Record<string, unknown>[] : [];
+
+  const factIds = rawFacts.map(f => Number(f.id ?? f.fact_id)).filter(n => Number.isSafeInteger(n) && n > 0);
+  const factMap = await loadFactVisibilityMap(deps.engine, scope.sourceId, factIds);
+
+  const slugs: string[] = [];
+  for (const p of rawPages) if (typeof p.slug === 'string') slugs.push(p.slug);
+  for (const t of rawThreads) {
+    if (typeof t.slug === 'string') slugs.push(t.slug);
+    if (typeof t.entity_slug === 'string') slugs.push(t.entity_slug);
+  }
+  for (const c of rawBeliefChanges) if (typeof c.slug === 'string') slugs.push(c.slug);
+  for (const dbFact of factMap.values()) {
+    if (dbFact.source_markdown_slug) slugs.push(dbFact.source_markdown_slug);
+  }
+
+  const visMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, slugs);
+
+  const pages = rawPages.filter(p =>
+    pageRowVisibleInScope(scope, typeof p.slug === 'string' ? p.slug : null, typeof p.source_id === 'string' ? p.source_id : scope.sourceId, p, visMap),
+  );
+  const facts = rawFacts.filter(f => factRowVisibleInScope(scope, f, factMap, visMap));
+  const threads = rawThreads.filter(t => {
+    const tSlug = typeof t.slug === 'string' ? t.slug : (typeof t.entity_slug === 'string' ? t.entity_slug : null);
+    if (tSlug) return pageRowVisibleInScope(scope, tSlug, typeof t.source_id === 'string' ? t.source_id : scope.sourceId, t, visMap);
+    return scope.visibility === 'private' || t.visibility !== 'private';
+  });
+  const beliefChanges = rawBeliefChanges.filter(c =>
+    pageRowVisibleInScope(scope, typeof c.slug === 'string' ? c.slug : null, scope.sourceId, c, visMap),
+  );
+
+  const droppedAny =
+    pages.length !== rawPages.length ||
+    facts.length !== rawFacts.length ||
+    threads.length !== rawThreads.length ||
+    beliefChanges.length !== rawBeliefChanges.length;
+
+  return {
+    ...out,
+    pages,
+    facts,
+    threads,
+    ...(rawBeliefs ? { beliefs: { ...rawBeliefs, changes: beliefChanges } } : {}),
+    text: droppedAny ? renderFilteredLines({ pages, facts, threads }) : (typeof out.text === 'string' ? out.text : ''),
+  };
+}
+
+async function filterContextPackOpResult(
+  deps: InternalHandlerDeps,
+  scope: NormalizedScope,
+  rawResult: unknown,
+): Promise<unknown> {
+  const out = asObj(rawResult);
+  const rawCards = Array.isArray(out.cards) ? out.cards as Record<string, unknown>[] : [];
+  const rawFacts = Array.isArray(out.facts) ? out.facts as Record<string, unknown>[] : [];
+  const rawEntityFacts = Array.isArray(out.entity_facts) ? out.entity_facts as Record<string, unknown>[] : [];
+  const rawThreads = Array.isArray(out.open_threads) ? out.open_threads as Record<string, unknown>[] : [];
+  const rawCore = out.core && typeof out.core === 'object' ? asObj(out.core) : null;
+  const rawCorePages = rawCore && Array.isArray(rawCore.pages) ? rawCore.pages as Record<string, unknown>[] : [];
+
+  const factIds = [...rawFacts, ...rawEntityFacts]
+    .map(f => Number(f.id ?? f.fact_id))
+    .filter(n => Number.isSafeInteger(n) && n > 0);
+  const factMap = await loadFactVisibilityMap(deps.engine, scope.sourceId, factIds);
+
+  const slugs: string[] = [];
+  for (const c of rawCards) {
+    if (typeof c.slug === 'string') slugs.push(c.slug);
+    if (Array.isArray(c.edges)) {
+      for (const e of c.edges as Record<string, unknown>[]) {
+        if (typeof e.slug === 'string') slugs.push(e.slug);
+        if (typeof e.target === 'string') slugs.push(e.target);
+        if (typeof e.to === 'string') slugs.push(e.to);
+      }
+    }
+    const nm = asObj(c.newer_mentions);
+    if (Array.isArray(nm.rows)) {
+      for (const r of nm.rows as Record<string, unknown>[]) if (typeof r.slug === 'string') slugs.push(r.slug);
+    }
+  }
+  for (const t of rawThreads) {
+    if (typeof t.slug === 'string') slugs.push(t.slug);
+    if (typeof t.entity_slug === 'string') slugs.push(t.entity_slug);
+  }
+  for (const cp of rawCorePages) {
+    if (typeof cp.slug === 'string') slugs.push(cp.slug);
+  }
+  for (const dbFact of factMap.values()) {
+    if (dbFact.source_markdown_slug) slugs.push(dbFact.source_markdown_slug);
+  }
+
+  const visMap = await loadPageVisibilityMap(deps.engine, scope.sourceId, slugs);
+
+  const cards = rawCards
+    .filter(c => pageRowVisibleInScope(scope, typeof c.slug === 'string' ? c.slug : null, typeof c.source_id === 'string' ? c.source_id : scope.sourceId, c, visMap))
+    .map(c => {
+      const next: Record<string, unknown> = { ...c };
+      if (Array.isArray(c.edges)) {
+        next.edges = (c.edges as Record<string, unknown>[]).filter(e => {
+          const ref = typeof e.slug === 'string' ? e.slug : (typeof e.target === 'string' ? e.target : (typeof e.to === 'string' ? e.to : null));
+          return ref ? pageRowVisibleInScope(scope, ref, typeof e.source_id === 'string' ? e.source_id : scope.sourceId, e, visMap) : true;
+        });
+      }
+      if (c.newer_mentions && typeof c.newer_mentions === 'object') {
+        const nm = asObj(c.newer_mentions);
+        if (Array.isArray(nm.rows)) {
+          next.newer_mentions = {
+            ...nm,
+            rows: (nm.rows as Record<string, unknown>[]).filter(r =>
+              pageRowVisibleInScope(scope, typeof r.slug === 'string' ? r.slug : null, typeof r.source_id === 'string' ? r.source_id : scope.sourceId, r, visMap),
+            ),
+          };
+        }
+      }
+      return next;
+    });
+
+  const facts = rawFacts.filter(f => factRowVisibleInScope(scope, f, factMap, visMap));
+  const entityFacts = rawEntityFacts.filter(f => factRowVisibleInScope(scope, f, factMap, visMap));
+  const openThreads = rawThreads.filter(t => {
+    const tSlug = typeof t.slug === 'string' ? t.slug : (typeof t.entity_slug === 'string' ? t.entity_slug : null);
+    if (tSlug) return pageRowVisibleInScope(scope, tSlug, typeof t.source_id === 'string' ? t.source_id : scope.sourceId, t, visMap);
+    return scope.visibility === 'private' || t.visibility !== 'private';
+  });
+  const corePages = rawCorePages.filter(cp =>
+    pageRowVisibleInScope(scope, typeof cp.slug === 'string' ? cp.slug : null, typeof cp.source_id === 'string' ? cp.source_id : scope.sourceId, cp, visMap),
+  );
+
+  const coreDropped = corePages.length !== rawCorePages.length;
+  const droppedAny =
+    coreDropped ||
+    cards.length !== rawCards.length ||
+    facts.length !== rawFacts.length ||
+    entityFacts.length !== rawEntityFacts.length ||
+    openThreads.length !== rawThreads.length;
+
+  const next: Record<string, unknown> = {
+    ...out,
+    cards,
+    open_threads: openThreads,
+    facts,
+    entity_facts: entityFacts,
+    ...(rawCore ? { core: { ...rawCore, pages: corePages, ...(coreDropped ? { text: '' } : {}) } } : {}),
+    text: droppedAny
+      ? renderFilteredLines({ cards, facts: [...entityFacts, ...facts], threads: openThreads })
+      : (typeof out.text === 'string' ? out.text : ''),
+  };
+  if (droppedAny) {
+    delete next.brief;
+    delete next.profile;
+    delete next.at_risk;
+  }
+  return next;
+}
 
 export async function handleOpsCall(
   deps: InternalHandlerDeps,
@@ -1043,14 +1584,21 @@ export async function handleOpsCall(
     );
   }
   const op = requireOp(opName);
-  const args = asObj(body.arguments);
+  const safeArgs = precheckOpsCallArgs(scope, opName, asObj(body.arguments));
   const ctx = buildInternalContext(deps, scope);
-  const result = await withEngineScope(deps.engine, () =>
-    withRequestConfigSnapshot(deps.engine, () => op.handler(ctx, {
-      ...args,
-      ...(opName !== 'whoami' && opName !== 'sources_list' && args.source_id === undefined ? { source_id: scope.sourceId } : {}),
-    })),
+  const rawResult = await withEngineScope(deps.engine, () =>
+    withRequestConfigSnapshot(deps.engine, () => op.handler(ctx, safeArgs)),
   );
+
+  let result = rawResult;
+  if (opName === 'entity') {
+    result = await filterEntityOpResult(deps, scope, rawResult);
+  } else if (opName === 'delta') {
+    result = await filterDeltaOpResult(deps, scope, rawResult);
+  } else if (opName === 'context_pack') {
+    result = await filterContextPackOpResult(deps, scope, rawResult);
+  }
+
   return {
     status: 200,
     body: { ok: true, api_version: INTERNAL_API_VERSION, operation: opName, source_id: scope.sourceId, result },

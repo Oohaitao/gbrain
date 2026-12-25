@@ -1,19 +1,21 @@
 /**
- * Dedicated Loopback-Only / Unix-Domain-Socket Internal Native HTTP/JSON Server.
+ * Dedicated Private-Network (LAN / Docker Bridge / Loopback / Tailscale) or
+ * Unix-Domain-Socket Internal Native HTTP/JSON Server.
  *
- * Physical isolation guarantees (Section 3.3):
- *   - TCP bind strictly refuses ANY non-loopback host (0.0.0.0, ::, LAN IP, etc.).
- *   - Incoming TCP sockets are double-checked to ensure remoteAddress is loopback.
- *   - Unix domain socket binds with restrictive permissions (default 0o600) and
- *     reaps stale non-listening socket files safely.
- *   - Protective anti-runaway circuit breaker (max in-flight + per-caller burst
- *     ceiling) prevents accidental infinite loops without applying public
- *     multi-tenant rate limits or OAuth ceremony.
- *   - Completely independent of `serve-http.ts` so the external MCP + OAuth
- *     surface stays 100% untouched and backward-compatible.
+ * Network isolation guarantees (Phase 1 updated policy — LAN-wide allowed, public internet blocked):
+ *   - TCP bind allows 0.0.0.0, ::, loopback, and private LAN IPs (refuses public IPs/domains).
+ *   - Incoming TCP peer address MUST be loopback, RFC1918 (10/8, 172.16/12, 192.168/16),
+ *     CGNAT/Tailscale (100.64/10), IPv6 ULA (fc00::/7), IPv6 link-local (fe80::/10),
+ *     or IPv4-mapped IPv6 of a private/loopback IPv4 address. Public IPs get 403 `private_network_only`.
+ *   - Anti-misconfigured-reverse-proxy guard: rejects requests carrying `CF-Connecting-IP` or
+ *     `True-Client-IP`, or `X-Forwarded-For` containing any non-private/public IP (403 `private_network_only`).
+ *   - Unix domain socket remains optionally supported with restrictive permissions.
+ *   - Protective anti-runaway circuit breaker (max in-flight + per-caller burst ceiling)
+ *     prevents accidental infinite loops without applying public multi-tenant rate limits.
+ *   - Completely independent of `serve-http.ts` so the external MCP + OAuth surface stays untouched.
  */
 
-import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import http, { type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import net from 'node:net';
 import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -26,6 +28,7 @@ import {
   INTERNAL_API_VERSION,
   type InternalApiErrorBody,
   type InternalServerOptions,
+  type InternalTransportKind,
 } from './types.ts';
 import { resolveSecretMode } from './scope.ts';
 import {
@@ -45,28 +48,124 @@ import {
 } from './handlers.ts';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const WILDCARD_BIND_HOSTS = new Set(['0.0.0.0', '::']);
 const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_INFLIGHT = 64;
 const DEFAULT_MAX_REQ_PER_MIN = 1_200;
 
-/** Strictly verify that a TCP bind target is loopback-only. */
+/** Strictly verify that a host is loopback-only. */
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
   return LOOPBACK_HOSTS.has(normalized);
 }
 
-/** Verify incoming TCP peer address is loopback (Unix sockets have undefined remoteAddress). */
-export function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+function isPrivateOrLoopbackIPv4(ip: string): boolean {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  const octets = parts.map(p => Number(p));
+  if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  // 127.0.0.0/8 loopback
+  if (a === 127) return true;
+  // 10.0.0.0/8 RFC1918
+  if (a === 10) return true;
+  // 172.16.0.0/12 RFC1918 (includes Docker default bridge 172.17.0.0/16)
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  // 192.168.0.0/16 RFC1918
+  if (a === 192 && b === 168) return true;
+  // 100.64.0.0/10 CGNAT / Tailscale
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+/**
+ * Returns true iff `raw` is a loopback or private-network IP address:
+ *   - IPv4: 127/8, 10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT/Tailscale)
+ *   - IPv6: ::1, fc00::/7 (ULA), fe80::/10 (link-local), or IPv4-mapped ::ffff:<private-v4>
+ */
+export function isPrivateNetworkIp(raw: string): boolean {
+  const stripped = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  if (!stripped) return false;
+  if (net.isIPv4(stripped)) return isPrivateOrLoopbackIPv4(stripped);
+  if (!net.isIPv6(stripped)) return false;
+
+  // ::1 loopback (also handles expanded forms like 0:0:0:0:0:0:0:1)
+  if (stripped === '::1' || /^(?:0{1,4}:){7}0{0,3}1$/.test(stripped)) return true;
+
+  // IPv4-mapped IPv6 in dotted-quad form: ::ffff:a.b.c.d
+  const v4Mapped = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(stripped);
+  if (v4Mapped) return isPrivateOrLoopbackIPv4(v4Mapped[1]!);
+
+  // IPv4-mapped IPv6 in hex form: ::ffff:xxxx:yyyy
+  const v4MappedHex = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(stripped);
+  if (v4MappedHex) {
+    const hi = Number.parseInt(v4MappedHex[1]!, 16);
+    const lo = Number.parseInt(v4MappedHex[2]!, 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isPrivateOrLoopbackIPv4(ipv4);
+  }
+
+  // First hextet for ULA (fc00::/7) and link-local (fe80::/10)
+  const firstGroup = stripped.split(':')[0] ?? '';
+  if (!firstGroup) return false;
+  const firstVal = Number.parseInt(firstGroup, 16);
+  if (!Number.isFinite(firstVal)) return false;
+  // fc00::/7 -> 0xfc00..0xfdff
+  if ((firstVal & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 -> 0xfe80..0xfebf
+  if ((firstVal & 0xffc0) === 0xfe80) return true;
+  return false;
+}
+
+/** Allowed bind hosts for `--internal-bind`: 0.0.0.0, ::, localhost, loopback, or private LAN IP. */
+export function isAllowedInternalBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!normalized) return false;
+  if (WILDCARD_BIND_HOSTS.has(normalized) || normalized === 'localhost') return true;
+  return isPrivateNetworkIp(normalized);
+}
+
+/** Verify incoming TCP peer address is private/loopback (Unix sockets have undefined remoteAddress). */
+export function isPrivateNetworkRemoteAddress(addr: string | undefined): boolean {
   if (!addr) return true; // Unix domain socket
+  return isPrivateNetworkIp(addr);
+}
+
+/** Back-compat alias kept for existing callers/tests. */
+export function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return true;
   const normalized = addr.trim().toLowerCase();
-  return normalized === '127.0.0.1'
-    || normalized === '::1'
-    || normalized === '::ffff:127.0.0.1';
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1';
+}
+
+/**
+ * Detect accidental public reverse-proxy / CDN / tunnel exposure:
+ *   - Rejects CF-Connecting-IP and True-Client-IP unconditionally
+ *   - Rejects X-Forwarded-For if any hop is not a valid private/loopback IP
+ */
+export function checkPublicProxyHeaders(headers: IncomingHttpHeaders): string | null {
+  const cfIp = headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim().length > 0) return 'cf_connecting_ip_header';
+  if (Array.isArray(cfIp) && cfIp.some(v => v.trim().length > 0)) return 'cf_connecting_ip_header';
+
+  const trueClientIp = headers['true-client-ip'];
+  if (typeof trueClientIp === 'string' && trueClientIp.trim().length > 0) return 'true_client_ip_header';
+  if (Array.isArray(trueClientIp) && trueClientIp.some(v => v.trim().length > 0)) return 'true_client_ip_header';
+
+  const xff = headers['x-forwarded-for'];
+  const rawXff = Array.isArray(xff) ? xff.join(',') : (typeof xff === 'string' ? xff : '');
+  if (rawXff.trim().length > 0) {
+    const hops = rawXff.split(',').map(s => s.trim()).filter(Boolean);
+    if (hops.length === 0 || hops.some(hop => !isPrivateNetworkIp(hop))) {
+      return 'public_x_forwarded_for';
+    }
+  }
+  return null;
 }
 
 export interface InternalApiServerHandle {
   server: Server;
-  transport: { kind: 'loopback_tcp' | 'unix_socket'; bind: string };
+  transport: { kind: InternalTransportKind; bind: string };
   url?: string;
   socketPath?: string;
   close(): Promise<void>;
@@ -149,6 +248,7 @@ function formatErrorBody(err: unknown): { status: number; body: InternalApiError
         error: err.code,
         code: err.canonicalCode,
         message: err.message,
+        ...(err.reason ? { reason: err.reason } : {}),
         ...(err.suggestion ? { suggestion: err.suggestion } : {}),
         ...(err.detail ? { detail: err.detail } : {}),
         ...(err.retryable !== undefined ? { retryable: err.retryable } : {}),
@@ -198,26 +298,41 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Rec
 /** Build the pure HTTP request handler for the internal direct JSON API. */
 export function createInternalApiRequestHandler(
   deps: InternalHandlerDeps,
-  opts: { maxBodyBytes?: number; maxInflight?: number; maxRequestsPerMinute?: number; enforceLoopbackPeer?: boolean } = {},
+  opts: { maxBodyBytes?: number; maxInflight?: number; maxRequestsPerMinute?: number; enforcePrivatePeer?: boolean } = {},
 ): (req: IncomingMessage, res: ServerResponse) => void {
   const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const breaker = new RunawayBreaker(
     opts.maxInflight ?? DEFAULT_MAX_INFLIGHT,
     opts.maxRequestsPerMinute ?? DEFAULT_MAX_REQ_PER_MIN,
   );
-  const enforceLoopbackPeer = opts.enforceLoopbackPeer !== false;
+  const enforcePrivatePeer = opts.enforcePrivatePeer !== false;
 
   return (req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
-      if (enforceLoopbackPeer && deps.transport.kind === 'loopback_tcp' && !isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
-        sendJson(res, 403, {
-          ok: false,
-          api_version: INTERNAL_API_VERSION,
-          error: 'loopback_only',
-          code: 'loopback_only',
-          message: 'Internal GBrain API accepts loopback connections only.',
-        });
-        return;
+      if (enforcePrivatePeer && deps.transport.kind === 'private_tcp') {
+        if (!isPrivateNetworkRemoteAddress(req.socket?.remoteAddress)) {
+          sendJson(res, 403, {
+            ok: false,
+            api_version: INTERNAL_API_VERSION,
+            error: 'private_network_only',
+            code: 'private_network_only',
+            reason: 'public_peer_ip',
+            message: 'Internal GBrain API accepts private LAN and loopback connections only.',
+          });
+          return;
+        }
+        const proxyViolation = checkPublicProxyHeaders(req.headers);
+        if (proxyViolation) {
+          sendJson(res, 403, {
+            ok: false,
+            api_version: INTERNAL_API_VERSION,
+            error: 'private_network_only',
+            code: 'private_network_only',
+            reason: proxyViolation,
+            message: 'Internal GBrain API rejects requests forwarded from public proxies or tunnels.',
+          });
+          return;
+        }
       }
 
       const callerKey = String(req.headers['x-gbrain-internal-caller'] ?? req.socket?.remoteAddress ?? 'local');
@@ -359,7 +474,7 @@ export function resolveInternalServerConfig(
   const socketPath = (flagValue('--internal-socket') ?? env.GBRAIN_INTERNAL_SOCKET)?.trim() || undefined;
   const portRaw = flagValue('--internal-port') ?? env.GBRAIN_INTERNAL_PORT;
   const port = parsePositiveInt(portRaw);
-  const bind = (flagValue('--internal-bind') ?? env.GBRAIN_INTERNAL_BIND)?.trim() || '127.0.0.1';
+  const bind = (flagValue('--internal-bind') ?? env.GBRAIN_INTERNAL_BIND)?.trim() || '0.0.0.0';
   if (!socketPath && port === undefined) return null;
   const maxInflight = parsePositiveInt(env.GBRAIN_INTERNAL_MAX_INFLIGHT);
   const maxRequestsPerMinute = parsePositiveInt(env.GBRAIN_INTERNAL_MAX_RPM);
@@ -375,8 +490,8 @@ export function resolveInternalServerConfig(
 }
 
 /**
- * Start the dedicated loopback-only or Unix-domain-socket internal direct API server.
- * Hard-refuses any non-loopback TCP bind address.
+ * Start the dedicated private-network or Unix-domain-socket internal direct API server.
+ * Hard-refuses any public TCP bind address and enforces private-network-only inbound checks.
  */
 export async function startInternalApiServer(
   engine: BrainEngine,
@@ -387,7 +502,7 @@ export async function startInternalApiServer(
   const secretMode = options.secretMode ?? resolveSecretMode();
 
   const isUnix = Boolean(options.socketPath);
-  let transport: { kind: 'loopback_tcp' | 'unix_socket'; bind: string };
+  let transport: { kind: InternalTransportKind; bind: string };
 
   if (isUnix) {
     const socketPath = options.socketPath!;
@@ -404,12 +519,12 @@ export async function startInternalApiServer(
     }
     transport = { kind: 'unix_socket', bind: socketPath };
   } else {
-    const bind = (options.bind ?? '127.0.0.1').trim();
-    if (!isLoopbackHost(bind)) {
+    const bind = (options.bind ?? '0.0.0.0').trim();
+    if (!isAllowedInternalBindHost(bind)) {
       throw opError(
         'invalid_params',
-        `Internal direct API refuses non-loopback bind host "${bind}". Only 127.0.0.1, ::1, or localhost are allowed.`,
-        'Bind the internal direct API strictly to 127.0.0.1, ::1, or a local Unix domain socket (--internal-socket).',
+        `Internal direct API refuses public bind host "${bind}". Only 0.0.0.0, ::, loopback, or private LAN IPs are allowed.`,
+        'Bind the internal direct API to 0.0.0.0, ::, 127.0.0.1, a private LAN IP, or a local Unix socket (--internal-socket).',
         { reason: 'internal_bind_refused' },
       );
     }
@@ -417,7 +532,7 @@ export async function startInternalApiServer(
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
       throw opError('invalid_params', `Invalid internal API port: ${String(options.port)}.`, 'Pass a TCP port between 1 and 65535 (or 0 for ephemeral).');
     }
-    transport = { kind: 'loopback_tcp', bind: `${bind}:${port}` };
+    transport = { kind: 'private_tcp', bind: `${bind}:${port}` };
   }
 
   const deps: InternalHandlerDeps = { engine, config, secretMode, transport, log };
@@ -442,7 +557,7 @@ export async function startInternalApiServer(
     if (isUnix) {
       server.listen(options.socketPath!);
     } else {
-      server.listen(options.port ?? 0, (options.bind ?? '127.0.0.1').trim());
+      server.listen(options.port ?? 0, (options.bind ?? '0.0.0.0').trim());
     }
   });
 
@@ -455,11 +570,12 @@ export async function startInternalApiServer(
   } else {
     const addr = server.address();
     const resolvedPort = typeof addr === 'object' && addr ? addr.port : (options.port ?? 0);
-    const bindHost = (options.bind ?? '127.0.0.1').trim();
-    const hostFormatted = bindHost.includes(':') && !bindHost.startsWith('[') ? `[${bindHost}]` : bindHost;
+    const bindHost = (options.bind ?? '0.0.0.0').trim();
+    const clientHost = WILDCARD_BIND_HOSTS.has(bindHost) ? '127.0.0.1' : bindHost;
+    const hostFormatted = clientHost.includes(':') && !clientHost.startsWith('[') ? `[${clientHost}]` : clientHost;
     transport.bind = `${bindHost}:${resolvedPort}`;
     url = `http://${hostFormatted}:${resolvedPort}`;
-    log(`[gbrain serve] Internal direct API listening on ${url} (loopback-only)`);
+    log(`[gbrain serve] Internal direct API listening on ${bindHost}:${resolvedPort} (private-network-only; public IPs blocked)`);
   }
 
   let closed = false;
