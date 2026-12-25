@@ -26,6 +26,9 @@ export const help: CliHelpSpec = {
     { name: '--log-full-params', type: 'boolean', desc: 'Log raw request payloads instead of redacted summaries (debug only).' },
     { name: '--suppress-bootstrap-token', type: 'boolean', desc: 'Never print the admin bootstrap token (pair with GBRAIN_ADMIN_BOOTSTRAP_TOKEN).' },
     { name: '--print-admin-token', type: 'boolean', desc: 'Print the generated admin token even when stdout is not a TTY.' },
+    { name: '--internal-port', type: 'number', desc: 'Loopback-only HTTP port for the internal direct JSON API (or GBRAIN_INTERNAL_PORT).' },
+    { name: '--internal-bind', type: 'string', desc: 'Loopback bind host for the internal direct JSON API (127.0.0.1, ::1, or localhost; or GBRAIN_INTERNAL_BIND).' },
+    { name: '--internal-socket', type: 'string', desc: 'Local Unix domain socket path for the internal direct JSON API (or GBRAIN_INTERNAL_SOCKET).' },
   ],
   examples: [
     'gbrain serve',

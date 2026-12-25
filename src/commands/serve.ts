@@ -272,6 +272,14 @@ export async function finishHttpServe(
   exitOnce(0);
 }
 
+/** Lazy-load and start the loopback/Unix-socket internal direct API when configured by CLI flag or env. */
+async function startInternalApiIfConfigured(engine: BrainEngine, args: readonly string[], log: (msg: string) => void) {
+  if (!args.includes('--internal-port') && !args.includes('--internal-socket') && !process.env.GBRAIN_INTERNAL_PORT && !process.env.GBRAIN_INTERNAL_SOCKET) return null;
+  const mod = await import('../internal-api/server.ts');
+  const cfg = mod.resolveInternalServerConfig(args);
+  return cfg ? mod.startInternalApiServer(engine, { ...cfg, log }) : null;
+}
+
 /** gbrain serve (stdio and --http) runs in a local scope, so its own AI calls use the process gateway (engine-scope.ts). */
 export function runServe(engine: BrainEngine, args: string[] = [], opts: ServeOptions = {}) {
   return withLocalScope(() => serveBrain(engine, args, opts));
@@ -465,6 +473,7 @@ async function serveBrain(
 
     const cliSocket = cliSocketOn ? await (await import('../core/cli-socket/server.ts')).startCliSocket(engine, httpLog) : null;
     const googleSocket = googleSocketOn ? await (await import('../core/google-socket/server.ts')).startGoogleSocketForServe(httpLog) : null;
+    const internalApi = await startInternalApiIfConfigured(engine, args, httpLog);
     try {
       await runHttp(engine, { port, tokenTtl, enableDcr, enableDcrInsecure, publicUrl, logFullParams, bind, suppressBootstrapToken, printAdminToken, surface, ...(advertise ? { advertise } : {}), adoptServer: opts.adoptServer });
     } finally {
@@ -474,6 +483,7 @@ async function serveBrain(
       mcpLogPrune?.stop();
       cliSocket?.close();
       googleSocket?.close();
+      await internalApi?.close();
     }
 
     await finishHttpServe(engine, opts);

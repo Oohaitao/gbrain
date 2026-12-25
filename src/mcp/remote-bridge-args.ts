@@ -18,11 +18,11 @@ const SURFACE_ORDER: readonly McpSurface[] = ['verbs', 'core', 'starter', 'full'
 /** Serve flags that take a value, with the shape a value must have to be kept in a fix (null: never kept). */
 const VALUE_FLAGS: Record<string, RegExp | null> = {
   '--surface': /^(verbs|core|starter|full)$/, '--advertise': /^(verbs|core|starter|full)$/, '--access': /^(full|read-only)$/,
-  '--port': /^\d{1,5}$/, '--bind': /^[A-Za-z0-9.:[\]-]{1,64}$/, '--token-ttl': /^\d{1,9}$/, '--stdio-idle-timeout': /^\d{1,9}$/,
+  '--port': /^\d{1,5}$/, '--bind': /^[A-Za-z0-9.:[\]-]{1,64}$/, '--internal-port': /^\d{1,5}$/, '--internal-bind': /^[A-Za-z0-9.:[\]-]{1,64}$/, '--internal-socket': null, '--token-ttl': /^\d{1,9}$/, '--stdio-idle-timeout': /^\d{1,9}$/,
   '--stdio-member': /^[a-z0-9][a-z0-9-]{0,63}$/, '--public-url': /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?\/?$/, '--takes-holders': null, '--scopes': null,
 };
 const BOOLEAN_FLAGS = new Set(['--http', '--source-guard', '--fail-fast', '--cli-socket', '--enable-dcr', '--enable-dcr-insecure', '--log-full-params', '--suppress-bootstrap-token', '--print-admin-token']);
-const HTTP_FLAGS = new Set(['--http', '--port', '--bind', '--public-url', '--token-ttl', '--enable-dcr', '--enable-dcr-insecure', '--log-full-params', '--suppress-bootstrap-token', '--print-admin-token', '--scopes']);
+const HTTP_FLAGS = new Set(['--http', '--port', '--bind', '--internal-port', '--internal-bind', '--internal-socket', '--public-url', '--token-ttl', '--enable-dcr', '--enable-dcr-insecure', '--log-full-params', '--suppress-bootstrap-token', '--print-admin-token', '--scopes']);
 const BRIDGE_NOTE = 'Bare `gbrain serve` on this thin client is the stdio bridge to that brain (it accepts --surface, --advertise and --source-guard).';
 
 const flagName = (a: string): string => (a.startsWith('--') && a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
