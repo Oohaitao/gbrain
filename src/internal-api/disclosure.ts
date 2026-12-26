@@ -547,7 +547,7 @@ export async function handleMemoryIndex(
   const packedSkills: CompactSkillIndexEntry[] = [];
   let budgetUsed = 0;
   for (const s of matchedSkills) {
-    if (budgetUsed + s.estimated_tokens > skillCap && packedSkills.length > 0) continue;
+    if (budgetUsed + s.estimated_tokens > skillCap) continue;
     if (budgetUsed + s.estimated_tokens > budgetTokens) continue;
     packedSkills.push(s);
     budgetUsed += s.estimated_tokens;

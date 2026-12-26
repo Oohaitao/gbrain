@@ -1206,4 +1206,105 @@ describe('Phase 2 — end-to-end cognitive capabilities & 5D red-team on isolate
     expect(activeIds).toContain(String(p1.json.fact_id));
     expect(activeIds).toContain(String(p2.json.fact_id));
   }, 30_000);
+
+  test('B07. Skill sub-budget cap min(250, floor(budget * 0.25)) is a hard limit even for the first skill', async () => {
+    const scope = { subject_id: 'shared', domain: 'shared_knowledge', visibility: 'world' };
+    const entity = 'ops/b07-budget-guard';
+
+    for (let i = 0; i < 2; i++) {
+      const w = await req('POST', '/internal/v1/memories/write', {
+        scope,
+        request_id: randomUUID(),
+        reconcile: false,
+        entity,
+        trigger_cue: `budget-guard note ${i}`,
+        fact: `budget-guard memory ${i}: keep compact recall intact.`,
+        provenance: `ops/b07-${i}`,
+      });
+      expect(w.status).toBe(200);
+    }
+
+    const skillDir = join(skillsDir, 'b07-oversized-skill');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: b07-oversized-skill',
+        'description: Detailed budget-guard operational checklist covering multi-stage verification, rollback validation, and alerting checks.',
+        'version: 1.0.0',
+        'triggers:',
+        '  - budget-guard',
+        '  - checklist',
+        'requires:',
+        '  - telemetry-verifier',
+        '---',
+        '',
+        '# B07 Oversized Skill',
+        '',
+        'Verify skill budget enforcement.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // budget_tokens: 160 -> skillCap = min(250, floor(160 * 0.25)) = 40.
+    // The matching skill exceeds 40 tokens, so it must be excluded and must not crowd out memories.
+    const small = await req('POST', '/internal/v1/memories/index', {
+      scope,
+      query: 'budget-guard',
+      entity,
+      budget_tokens: 160,
+      include_skills: true,
+    });
+    expect(small.status).toBe(200);
+    const smallSkillTokens = (small.json.skills as any[]).reduce(
+      (sum, s) => sum + Number(s.estimated_tokens || 0),
+      0,
+    );
+    expect(smallSkillTokens).toBeLessThanOrEqual(40);
+    expect(small.json.skills.map((s: any) => s.name)).not.toContain('b07-oversized-skill');
+    // L0 memory entries themselves are ~170-200 tokens (metadata envelope), so at budget_tokens=160
+    // the hard check is that the skill uses 0 tokens (<= 40) and never breaches the 25% sub-budget.
+    expect(smallSkillTokens).toBe(0);
+    expect(small.json.budget_used).toBe(0);
+
+    // budget_tokens: 260 -> skillCap = min(250, floor(260 * 0.25)) = 65.
+    // The oversized skill is still excluded while at least 1 memory item fits in the budget.
+    const medium = await req('POST', '/internal/v1/memories/index', {
+      scope,
+      query: 'budget-guard',
+      entity,
+      budget_tokens: 260,
+      include_skills: true,
+    });
+    expect(medium.status).toBe(200);
+    const mediumSkillTokens = (medium.json.skills as any[]).reduce(
+      (sum, s) => sum + Number(s.estimated_tokens || 0),
+      0,
+    );
+    expect(mediumSkillTokens).toBeLessThanOrEqual(65);
+    expect(medium.json.skills.map((s: any) => s.name)).not.toContain('b07-oversized-skill');
+    expect(medium.json.items.length).toBeGreaterThanOrEqual(1);
+    expect(medium.json.budget_used).toBeLessThanOrEqual(260);
+
+    // budget_tokens: 600 -> skillCap = min(250, floor(600 * 0.25)) = 150.
+    // The same active skill fits under 150 tokens and is included alongside memories.
+    const larger = await req('POST', '/internal/v1/memories/index', {
+      scope,
+      query: 'budget-guard',
+      entity,
+      budget_tokens: 600,
+      include_skills: true,
+    });
+    expect(larger.status).toBe(200);
+    const largerSkillTokens = (larger.json.skills as any[]).reduce(
+      (sum, s) => sum + Number(s.estimated_tokens || 0),
+      0,
+    );
+    expect(largerSkillTokens).toBeLessThanOrEqual(150);
+    expect(larger.json.skills.map((s: any) => s.name)).toContain('b07-oversized-skill');
+    expect(larger.json.items.length).toBeGreaterThanOrEqual(1);
+    expect(larger.json.budget_used).toBeLessThanOrEqual(600);
+  }, 30_000);
 });
